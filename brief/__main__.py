@@ -1,0 +1,701 @@
+"""Manage the local summary service."""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import textwrap
+import time
+import urllib.request
+from pathlib import Path
+
+from brief import config, idle, upnp
+from brief.extract import chunk_text, html_to_text, is_blocked_ip
+from brief.client import magic_packet
+from brief.server import bearer_ok
+
+
+UNIT_DIR = Path.home() / ".config" / "systemd" / "user"
+
+
+def unit_bodies():
+    python = sys.executable
+    root = config.ROOT
+    return {
+        "brief-api.service": textwrap.dedent(
+            f"""\
+            [Unit]
+            Description=Article brief API
+            After=network-online.target
+            RequiresMountsFor={root}
+
+            [Service]
+            WorkingDirectory={root}
+            ExecStart={python} -m brief serve
+            Environment=PYTHONUNBUFFERED=1
+            Restart=on-failure
+            RestartSec=2
+
+            [Install]
+            WantedBy=default.target
+            """
+        ),
+        "brief-idle.service": textwrap.dedent(
+            f"""\
+            [Unit]
+            Description=Suspend this computer when it is idle
+            After=brief-api.service
+            RequiresMountsFor={root}
+
+            [Service]
+            WorkingDirectory={root}
+            ExecStart={python} -m brief idle
+            Environment=PYTHONUNBUFFERED=1
+            Restart=on-failure
+            RestartSec=5
+
+            [Install]
+            WantedBy=default.target
+            """
+        ),
+    }
+
+
+def _write_units():
+    UNIT_DIR.mkdir(parents=True, exist_ok=True)
+    for name, body in unit_bodies().items():
+        (UNIT_DIR / name).write_text(body, encoding="utf-8")
+
+
+def _connection_name(iface):
+    try:
+        name = subprocess.check_output(
+            ["nmcli", "-g", "GENERAL.CONNECTION", "device", "show", iface],
+            text=True,
+        ).strip()
+    except Exception:
+        return None
+    if not name or name == "--":
+        return None
+    return name
+
+
+def enable_wol(iface):
+    name = _connection_name(iface)
+    if not name:
+        return "NetworkManager has no active Ethernet connection"
+    result = subprocess.run(
+        ["nmcli", "connection", "modify", name, "802-3-ethernet.wake-on-lan", "magic"],
+        capture_output=True,
+        text=True,
+    )
+    stored = ""
+    if result.returncode == 0:
+        subprocess.run(["nmcli", "device", "reapply", iface], capture_output=True, text=True, timeout=20)
+        stored = subprocess.check_output(
+            ["nmcli", "-g", "802-3-ethernet.wake-on-lan", "connection", "show", name],
+            text=True,
+        ).strip()
+    wakeup = Path(f"/sys/class/net/{iface}/device/power/wakeup")
+    state = wakeup.read_text(encoding="utf-8").strip() if wakeup.exists() else "unknown"
+    return f"NetworkManager wake-on-lan is {stored or 'unchanged'}; PCI wakeup is {state}"
+
+
+def _try_root_wol(iface):
+    script = config.ROOT / "install-wol.sh"
+    result = subprocess.run(
+        ["sudo", "-n", "sh", str(script), iface],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode == 0:
+        return True, (result.stdout or "").strip()
+    return False, "sudo needs a password"
+
+
+def _desktop_file():
+    dest = Path.home() / ".local" / "share" / "applications" / "article-brief.desktop"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(
+        textwrap.dedent(
+            """\
+            [Desktop Entry]
+            Name=Article Brief
+            Comment=Summarize an article on this computer
+            Exec=xdg-open http://127.0.0.1:8788
+            Terminal=false
+            Type=Application
+            Categories=Utility;
+            """
+        ),
+        encoding="utf-8",
+    )
+
+
+def _wait_http(url, seconds):
+    for _ in range(seconds):
+        try:
+            with urllib.request.urlopen(url, timeout=2) as response:
+                if response.status == 200:
+                    return True
+        except Exception:
+            time.sleep(1)
+    return False
+
+
+def _public_ip():
+    try:
+        with urllib.request.urlopen("https://api.ipify.org", timeout=5) as response:
+            return response.read().decode().strip()
+    except Exception:
+        return ""
+
+
+def _service_state(name):
+    result = subprocess.run(
+        ["systemctl", "--user", "is-active", name],
+        capture_output=True,
+        text=True,
+    )
+    return (result.stdout or result.stderr).strip()
+
+
+def cmd_setup(_args):
+    stay = config.CONFIG_DIR / "stay-awake"
+    existed = stay.exists()
+    config.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    if not existed:
+        stay.write_text("setup\n", encoding="utf-8")
+    try:
+        settings = config.ensure()
+        _write_units()
+        _desktop_file()
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+        wol = enable_wol(settings.iface)
+        rooted, root_message = _try_root_wol(settings.iface)
+        linger = subprocess.run(
+            ["loginctl", "enable-linger", os.environ.get("USER", "admin")],
+            capture_output=True,
+            text=True,
+        )
+        subprocess.run(
+            ["systemctl", "--user", "enable", "--now", "brief-api.service", "brief-idle.service"],
+            check=True,
+        )
+        if not _wait_http(f"http://127.0.0.1:{settings.local_port}/healthz", 20):
+            subprocess.run(["journalctl", "--user", "-u", "brief-api.service", "-n", "40", "--no-pager"])
+            raise SystemExit("The summary API did not start")
+        time.sleep(2)
+        mapped, map_message, wan = upnp.mapping_status(settings.port, settings.lan_ip)
+        print()
+        print(f"Local page: http://127.0.0.1:{settings.local_port}")
+        print(f"Wake setting: {wol}")
+        if rooted:
+            print(f"Root wake hook: {root_message}")
+        else:
+            print("Root wake hook was not installed. Run this once and type your password:")
+            print(f"  sudo sh {config.ROOT / 'install-wol.sh'} {settings.iface}")
+        if linger.returncode != 0:
+            print("Could not enable boot start. The services still resume after sleep while you stay logged in.")
+        print(f"Router: {map_message}")
+        if wan:
+            print(f"Router public address: {wan}")
+        if not mapped:
+            print("If the router line says the port is not mapped, open http://192.168.100.1")
+            print(f"and forward TCP {settings.port} and UDP 9 to {settings.lan_ip}.")
+        print("Copy the client folder to your other servers with: python3 -m brief export-client")
+    finally:
+        if not existed:
+            stay.unlink(missing_ok=True)
+
+
+def cmd_start(_args):
+    _write_units()
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+    subprocess.run(
+        ["systemctl", "--user", "enable", "--now", "brief-api.service", "brief-idle.service"],
+        check=True,
+    )
+    subprocess.run(
+        ["systemctl", "--user", "restart", "brief-api.service", "brief-idle.service"],
+        check=True,
+    )
+    print("Started")
+
+
+def cmd_stop(_args):
+    from brief import engines
+
+    settings = config.load()
+    subprocess.run(
+        ["systemctl", "--user", "stop", "brief-api.service", "brief-idle.service"],
+        check=False,
+    )
+    engines.stop_all()
+    ok, message = upnp.delete_mapping(settings.port)
+    print(message if ok else f"Services stopped. Router mapping: {message}")
+
+
+def cmd_export(_args):
+    settings = config.load()
+    dest = config.CONFIG_DIR / "remote-bundle"
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(mode=0o700)
+    os.chmod(dest, 0o700)
+    shutil.copy(config.ROOT / "brief" / "client.py", dest / "client.py")
+    shutil.copy(config.cert_path(), dest / "cert.pem")
+    _mapped, _message, wan = upnp.mapping_status(settings.port, settings.lan_ip)
+    host = wan or _public_ip() or settings.lan_ip
+    env = (
+        f"BRIEF_URL=https://{host}:{settings.port}\n"
+        f"BRIEF_TOKEN={settings.token}\n"
+        "BRIEF_CA=./cert.pem\n"
+        f"BRIEF_MAC={settings.mac}\n"
+        "BRIEF_WOL_PORT=9\n"
+    )
+    env_path = dest / "brief.env"
+    env_path.write_text(env, encoding="utf-8")
+    os.chmod(env_path, 0o600)
+    (dest / "README.txt").write_text(
+        textwrap.dedent(
+            """\
+            Copy this folder to the web server and run:
+
+              python3 client.py --url "https://example.com/story"
+              python3 client.py --file article.txt --title "The headline"
+
+            Call it from the site's backend. Do not put the token in browser JavaScript.
+            The home computer can take about a minute to wake from sleep.
+            """
+        ),
+        encoding="utf-8",
+    )
+    print(dest)
+
+
+def cmd_status(_args):
+    settings = config.load()
+    print(f"Model: {settings.model}")
+    print(f"OCR: {settings.ocr_model}")
+    print(f"Local page: http://127.0.0.1:{settings.local_port}")
+    print(f"API port: {settings.port}")
+    print(f"LAN: {settings.lan_ip}  {settings.mac}  {settings.iface}")
+    print(f"Idle sleep after: {settings.idle_minutes} minutes away from the keyboard")
+    print(f"Articles older than {settings.article_max_age_days} days are left alone")
+    for name in (
+        "brief-api.service",
+        "brief-idle.service",
+        "vllm-main.service",
+        "vllm-ocr.service",
+        "ollama.service",
+    ):
+        print(f"{name}: {_service_state(name)}")
+    from brief.queue import EndpointError, load_config
+
+    try:
+        endpoints = load_config()
+    except EndpointError as exc:
+        print(f"Endpoints: {exc}")
+        endpoints = None
+    if endpoints is not None:
+        if not endpoints["endpoints"]:
+            print("Endpoints: none configured")
+        for item in endpoints["endpoints"]:
+            print(f"Endpoint: {item['name']}  {item['base_url']}")
+    body = idle.report(settings)
+    print(f"State: {body.get('state')} — {body.get('label')}")
+    print(
+        f"Empty polls: {body.get('empty_polls', 0)}/{body.get('empty_target', 3)}"
+        f"  sleep armed: {bool(body.get('sleep_armed'))}"
+    )
+    if body.get("last_poll"):
+        print(f"Last poll: {body['last_poll']}")
+    if body.get("last_error"):
+        print(f"Last poll error: {body['last_error']}")
+    if body["sleep_ok"]:
+        print("Sleep: idle, will suspend on the next check")
+    elif body["blockers"]:
+        print("Sleep: awake because " + "; ".join(body["blockers"]))
+    else:
+        print("Sleep: awake because sleep is not armed")
+    mapped, message, wan = upnp.mapping_status(settings.port, settings.lan_ip)
+    print(f"Router: {message}")
+    if wan:
+        seen = _public_ip()
+        print(f"Router address: {wan}")
+        if seen:
+            print(f"Address seen from the internet: {seen}")
+            if seen != wan:
+                print("Those addresses differ, so a mapping on this router may not be reachable.")
+    wakeup = Path(f"/sys/class/net/{settings.iface}/device/power/wakeup")
+    if wakeup.exists():
+        print(f"PCI wakeup: {wakeup.read_text(encoding='utf-8').strip()}")
+
+
+def cmd_doctor(args):
+    cmd_status(args)
+    print(enable_wol(config.load().iface))
+    api_unit = unit_bodies()["brief-api.service"]
+    if "ollama.service" in api_unit:
+        print("API unit: still starts Ollama")
+    else:
+        print("API unit: does not start Ollama")
+    for name in ("brief-vllm-main", "brief-vllm-ocr"):
+        path = Path.home() / ".local" / "bin" / name
+        print(f"{name}: {'present' if path.exists() else 'missing'}")
+    endpoints = config.CONFIG_DIR / "endpoints.json"
+    if endpoints.exists():
+        print(f"endpoints.json mode {endpoints.stat().st_mode & 0o777:o}")
+
+
+def cmd_call(args):
+    settings = config.load()
+    os.environ["BRIEF_URL"] = f"https://127.0.0.1:{settings.port}"
+    os.environ["BRIEF_TOKEN"] = settings.token
+    os.environ["BRIEF_CA"] = str(config.cert_path())
+    os.environ["BRIEF_WOL"] = "0"
+    os.environ["BRIEF_MAC"] = ""
+    from brief.client import summarize
+
+    text = args.text
+    if args.file:
+        text = Path(args.file).read_text(encoding="utf-8")
+    result = summarize(text=text, url=args.url, title=getattr(args, "title", None))
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+def cmd_self_test(_args):
+    packet = magic_packet("d8:5e:d3:6f:6e:50")
+    assert len(packet) == 102 and packet.startswith(b"\xff" * 6)
+    page = "<html><style>skip</style><script>nope</script><p>The council voted 5 to 2.</p></html>"
+    text = html_to_text(page)
+    assert "voted" in text and "skip" not in text and "nope" not in text
+    assert is_blocked_ip("192.168.100.5")
+    assert is_blocked_ip("127.0.0.1")
+    assert is_blocked_ip("169.254.169.254")
+    assert not is_blocked_ip("8.8.8.8")
+    chunks = chunk_text(("para\n\n" * 50) + ("word " * 3000))
+    assert len(chunks) > 1
+    assert bearer_ok("Bearer secret", "secret")
+    assert not bearer_ok("Bearer no", "secret")
+    assert not bearer_ok("", "secret")
+    import tempfile
+
+    from brief import auth
+
+    with tempfile.TemporaryDirectory() as login_root:
+        assert not auth.has_login(login_root)
+        created, reason = auth.create("bison", "correct horse", login_root)
+        assert created and not reason, reason
+        assert auth.check("bison", "correct horse", login_root)
+        assert not auth.check("bison", "wrong password", login_root)
+        assert not auth.check("other", "correct horse", login_root)
+        assert auth.session_ok(created, login_root)
+        assert (auth.path(login_root).stat().st_mode & 0o777) == 0o600
+        again, reason = auth.create("bison", "correct horse", login_root)
+        assert again is None and reason
+        mismatch, reason = auth.prepare_new_password("new password", "other password")
+        assert mismatch is None and reason == "Passwords do not match"
+        same, reason = auth.prepare_new_password("", "")
+        assert same == "" and not reason
+        changed, reason = auth.update("correct horse", "bison2", "new password", login_root)
+        assert changed and changed != created and not reason, reason
+        assert not auth.session_ok(created, login_root)
+        assert auth.session_ok(changed, login_root)
+        assert auth.check("bison2", "new password", login_root)
+        assert not auth.check("bison", "correct horse", login_root)
+        kept, reason = auth.update("new password", "bison3", "", login_root)
+        assert kept and auth.check("bison3", "new password", login_root) and not reason, reason
+        rejected, reason = auth.update("nope", "bison3", "", login_root)
+        assert rejected is None and reason == "Current password is wrong"
+        assert auth.session_ok(kept, login_root)
+        auth.clear_session(login_root)
+        assert not auth.session_ok(kept, login_root)
+        opened = auth.open_session("bison3", "new password", login_root)
+        assert opened and auth.session_ok(opened, login_root)
+        assert auth.open_session("bison3", "wrong password", login_root) is None
+    from brief.article import check_summary
+    from brief.checks import run as run_orchestration
+    from brief.extract import parse_document
+
+    good = (
+        "Regulators published new compliance guidance for banks this week. "
+        "The rule cuts reporting deadlines to five days and requires updated documentation."
+    )
+    ok, reason = check_summary(good, "Banks face new compliance guidance")
+    assert ok, reason
+    copied = good.replace("Regulators published new compliance guidance for banks this week.", "Banks face new compliance guidance.")
+    ok, reason = check_summary(copied, "Banks face new compliance guidance")
+    assert reason == "copied-title"
+    page = (
+        '<html lang="en"><head><title>Ignored</title>'
+        '<meta property="og:title" content="Harbor ferry adds a sailing">'
+        '<meta property="og:site_name" content="North Line">'
+        '<meta property="article:published_time" content="2026-11-29T12:00:00Z">'
+        '<link rel="canonical" href="https://example.com/ferry">'
+        "</head><body><p>The ferry carried 1200 people.</p></body></html>"
+    )
+    parsed = parse_document(page, "https://example.com/other")
+    assert parsed["title"] == "Harbor ferry adds a sailing"
+    assert parsed["url"] == "https://example.com/ferry"
+    assert parsed["publisher"] == "North Line"
+    assert parsed["published_at"] == "2026-11-29T12:00:00Z"
+    assert "1200" in parsed["text"]
+    from brief.article import SENTENCE_RE, prepare_summary, retry_instruction
+
+    noisy = (
+        "<html><body><nav><a>Subscribe</a> Iniciar sesión</nav>"
+        "<div class=\"menu\">Mundo Judicial Asociaciones judiciales</div>"
+        "<div class=\"elementor-widget-theme-post-content\">"
+        + ("<p>Los centros de datos ya compiten por la red y la comunidad paga el coste.</p>" * 8)
+        + "<p>Morrison R. Waite citó Munn v. Illinois, 1 de marzo de 1877. El 3 de noviembre cambió la factura.</p>"
+        + "</div></body></html>"
+    )
+    body = html_to_text(noisy)
+    assert "1877" in body and "Subscribe" not in body and "Mundo Judicial" not in body, body[:240]
+    spoken = (
+        "Manufacturers reported a PMI of 55.5 in the U.S. this October. "
+        "Carriers said the reading beat the forecast and extended the growth streak."
+    )
+    prepared = prepare_summary(spoken, "en")
+    ok, reason = check_summary(
+        prepared,
+        "October's 55.5 manufacturing PMI beats expectations",
+        excerpt="U.S. manufacturing grew for its 10th straight month.",
+    )
+    assert ok, (reason, prepared)
+    assert "U.S." not in prepared and "55.5" not in prepared
+    long_opener = (
+        "Investigadores de Hong Kong y Zhejiang descubrieron que los desequilibrios entre cristales "
+        "aceleran la degradación de las células solares de perovskita cuando la luz incide durante "
+        "muchas horas seguidas en el laboratorio. El tratamiento reparó estos defectos."
+    )
+    fitted = prepare_summary(long_opener, "es")
+    ok, reason = check_summary(fitted, "Una vía para la perovskita", excerpt="El ensayo duró horas.")
+    assert ok, (reason, fitted)
+    first = [item for item in SENTENCE_RE.findall(fitted) if item.strip()][0]
+    assert len(first.split()) == 32, fitted
+    huge = (
+        "Regulators published "
+        + " ".join(["one"] * 110)
+        + " update for banks today. Lenders must file the new reports within five days."
+    )
+    huge_fit = prepare_summary(huge, "en")
+    huge_first = [item for item in SENTENCE_RE.findall(huge_fit) if item.strip()][0]
+    assert len(huge_first.split()) <= 100, huge_fit
+    assert "words" in retry_instruction("opener-length", "en", long_opener).lower()
+    aside = "x" * 500 + " The aside mentions 140 characters."
+    no_digit = (
+        "Marchena denied that the courts are politicized. "
+        "He said the complaint judges the whole system by a handful of famous cases."
+    )
+    ok, reason = check_summary(no_digit, "Marchena niega la politización", excerpt=aside)
+    assert ok, (reason, no_digit)
+    ok, reason = check_summary(no_digit, "Rates fall 9.6 percent", excerpt="Demand weakened.")
+    assert reason == "missing-number"
+    from brief.article import ensure_number
+
+    kept = ensure_number(no_digit, "Rates fall 9.6 percent", "Demand weakened.", "en")
+    ok, reason = check_summary(kept, "Rates fall 9.6 percent", excerpt="Demand weakened.")
+    assert ok, (reason, kept)
+    roomy = (
+        "Operators published a plan for new data center power in three regions. "
+        "Residents asked for a written grid study before construction"
+        + ", including access and backup power" * 24
+        + "."
+    )
+    assert 520 < len(roomy) <= 1600, len(roomy)
+    ok, reason = check_summary(prepare_summary(roomy, "en"), "A round table on new campuses", excerpt="The grid is tight.")
+    assert ok, (reason, len(roomy))
+    long_summary = (
+        "Operators published a plan for a round table on data center power. "
+        + ("The discussion covers grid access and local objections. " * 30)
+    )
+    fitted_length = prepare_summary(long_summary, "en")
+    assert 80 <= len(fitted_length) <= 1600, len(fitted_length)
+    ok, reason = check_summary(fitted_length, "The Great Data Center Divide", excerpt="Power is scarce.")
+    assert ok, (reason, fitted_length[:180], len(fitted_length))
+    assert "digit" in retry_instruction("missing-number", "en").lower()
+    assert "2 or 3" in retry_instruction("sentences", "en", "One sentence only.")
+    dashed = (
+        "Regulators published new compliance guidance for banks this week. "
+        "The rule cuts reporting deadlines to five days — and requires updated documentation."
+    )
+    ok, reason = check_summary(dashed, "Banks face new compliance guidance")
+    assert reason == "dash", reason
+    choppy = (
+        "Banks moved. Rates rose today now. "
+        "The filing desk kept every paper the banks sent in this week and the week before that one."
+    )
+    ok, reason = check_summary(choppy, "Banks moved rates")
+    assert reason == "rhythm", (reason, choppy)
+    opposed = (
+        "It's not a delay. It's a new filing rule for every bank that still reports on paper this quarter."
+    )
+    ok, reason = check_summary(opposed, "Banks face a filing change")
+    assert reason == "antithesis", reason
+    invented = (
+        "Regulators published new compliance guidance for banks this week. "
+        "The fine is 44000 dollars and the clock for the new reports starts now."
+    )
+    ok, reason = check_summary(
+        invented,
+        "Banks face new compliance guidance",
+        excerpt="The rule covers filings and nothing in the note gives a fine.",
+    )
+    assert reason == "invented-number", reason
+    stock = (
+        "Regulators published new compliance guidance for banks this week. "
+        "The rule will leverage the reports the banks already file each quarter."
+    )
+    ok, reason = check_summary(stock, "Banks face new compliance guidance")
+    assert reason == "banned-word", reason
+    spanish = (
+        "Sanidad publicó la nueva regla de dispensación para los hospitales de referencia esta semana. "
+        "El cambio acorta el plazo de los informes y deja el fármaco en la farmacia del centro."
+    )
+    ok, reason = check_summary(spanish, "Sanidad cambia la dispensación", excerpt="El plazo pasa a cinco días.")
+    assert ok, reason
+    run_orchestration()
+    print("self-test ok")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Article summaries on this computer")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("setup", help="Install services, the model, and wake-on-LAN")
+    sub.add_parser("start")
+    sub.add_parser("stop")
+    sub.add_parser("status")
+    sub.add_parser("doctor", help="Check sleep, wake, and the router mapping")
+    sub.add_parser("export-client", help="Write the folder you copy to your web servers")
+    sub.add_parser("update-model", help="Show the vLLM models this computer serves")
+    endpoints = sub.add_parser("endpoints", help="Manage partner endpoints")
+    endpoint_commands = endpoints.add_subparsers(dest="action", required=True)
+    endpoint_commands.add_parser("list")
+    endpoint_add = endpoint_commands.add_parser("add")
+    endpoint_add.add_argument("--name", required=True)
+    endpoint_add.add_argument("--url", required=True)
+    endpoint_add.add_argument("--token", required=True)
+    endpoint_add.add_argument("--industry")
+    endpoint_add.add_argument("--language")
+    endpoint_remove = endpoint_commands.add_parser("remove")
+    endpoint_remove.add_argument("--name", required=True)
+    sub.add_parser("rotate-token", help="Issue a new token for your servers")
+    sub.add_parser("stay-awake", help="Do not auto-sleep for the next 6 hours")
+    sub.add_parser("allow-sleep")
+    sub.add_parser("retry", help="Clear the cooldown and check the queue again")
+    sub.add_parser("self-test")
+    idle_parser = sub.add_parser("idle")
+    idle_parser.add_argument("--check", action="store_true")
+    sub.add_parser("serve")
+
+    config_parser = sub.add_parser("config")
+    config_parser.add_argument(
+        "key",
+        nargs="?",
+        choices=("MODEL", "OCR_MODEL", "IDLE_MINUTES", "PORT", "ARTICLE_MAX_AGE_DAYS"),
+    )
+    config_parser.add_argument("value", nargs="?")
+
+    call = sub.add_parser("call", help="Summarize through the local HTTPS API")
+    call.add_argument("--text")
+    call.add_argument("--file")
+    call.add_argument("--url")
+    call.add_argument("--title")
+
+    args = parser.parse_args(argv)
+    if args.command == "setup":
+        cmd_setup(args)
+    elif args.command == "start":
+        cmd_start(args)
+    elif args.command == "stop":
+        cmd_stop(args)
+    elif args.command == "status":
+        cmd_status(args)
+    elif args.command == "doctor":
+        cmd_doctor(args)
+    elif args.command == "export-client":
+        cmd_export(args)
+    elif args.command == "update-model":
+        settings = config.load()
+        print(f"Summaries use {settings.model} at {settings.vllm_url}")
+        print(f"OCR uses {settings.ocr_model} at {settings.ocr_url}")
+        print("The weights stay in the Hugging Face cache. This does not start a server.")
+    elif args.command == "rotate-token":
+        config.rotate_token()
+        subprocess.run(["systemctl", "--user", "restart", "brief-api.service"], check=True)
+        print("Token rotated. Run python3 -m brief export-client and update your servers.")
+    elif args.command == "stay-awake":
+        path = config.CONFIG_DIR / "stay-awake"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("manual\n", encoding="utf-8")
+        print("Auto-sleep is paused for 6 hours.")
+    elif args.command == "allow-sleep":
+        (config.CONFIG_DIR / "stay-awake").unlink(missing_ok=True)
+        print("Auto-sleep is allowed again.")
+    elif args.command == "retry":
+        from brief.queue import ask_retry
+
+        ask_retry()
+        print("Retry requested. The queue is checked again within a few seconds.")
+    elif args.command == "self-test":
+        cmd_self_test(args)
+    elif args.command == "serve":
+        from brief.server import serve
+
+        serve()
+    elif args.command == "idle":
+        if args.check:
+            idle.check(config.load() if config.config_path().exists() else config.ensure())
+        else:
+            idle.loop()
+    elif args.command == "endpoints":
+        from brief.queue import EndpointError, add_endpoint, load_config, remove_endpoint
+
+        try:
+            if args.action == "list":
+                data = load_config()
+                if not data["endpoints"]:
+                    print("No endpoints configured")
+                for item in data["endpoints"]:
+                    extra = item["industry"] or "all industries"
+                    print(f"{item['name']}  {item['base_url']}  {extra}")
+            elif args.action == "add":
+                add_endpoint(
+                    args.name,
+                    args.url,
+                    args.token,
+                    industry=args.industry,
+                    language=args.language,
+                )
+                print(f"Saved endpoint {args.name}")
+            elif args.action == "remove":
+                remove_endpoint(args.name)
+                print(f"Removed endpoint {args.name}")
+        except EndpointError as exc:
+            raise SystemExit(str(exc)) from exc
+    elif args.command == "config":
+        if args.key and args.value:
+            config.update(args.key, args.value)
+            subprocess.run(["systemctl", "--user", "restart", "brief-api.service"], check=False)
+            print(f"{args.key} updated. If you changed PORT or the address, run export-client again.")
+        else:
+            settings = config.load()
+            print(f"MODEL={settings.model}")
+            print(f"OCR_MODEL={settings.ocr_model}")
+            print(f"IDLE_MINUTES={settings.idle_minutes}")
+            print(f"PORT={settings.port}")
+            print(f"ARTICLE_MAX_AGE_DAYS={settings.article_max_age_days}")
+            print("TOKEN is stored in ~/.config/brief/config.env")
+    elif args.command == "call":
+        cmd_call(args)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,402 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Article brief</title>
+<style>
+  :root {
+    color-scheme: light;
+    --bg: #efe6d6;
+    --card: #fbf6ee;
+    --ink: #241c14;
+    --muted: #6d6256;
+    --line: #e0d3c2;
+    --accent: #0e6b4e;
+    --accent-ink: #f4fff9;
+    --danger: #8d2e2e;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background:
+      radial-gradient(1200px 400px at 10% -10%, #f7f1e6 0%, transparent 50%),
+      var(--bg);
+    color: var(--ink);
+    font: 17px/1.5 "Iowan Old Style", Palatino, Georgia, serif;
+  }
+  main {
+    width: min(760px, calc(100% - 32px));
+    margin: 40px auto 64px;
+  }
+  header h1 {
+    margin: 0 0 4px;
+    font-size: 40px;
+    font-weight: 600;
+    letter-spacing: -0.03em;
+  }
+  header p { margin: 0 0 24px; color: var(--muted); }
+  .panel {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 18px;
+    padding: 18px;
+    margin-bottom: 16px;
+  }
+  label { display: block; font: 600 13px/1.3 system-ui, sans-serif; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted); margin-bottom: 6px; }
+  input[type="text"], input[type="password"] {
+    width: 100%;
+    margin: 0 0 12px;
+    padding: 10px 12px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: #fffdf8;
+    color: var(--ink);
+    font: 16px/1.4 system-ui, sans-serif;
+  }
+  button {
+    margin-top: 14px;
+    border: 0;
+    background: var(--accent);
+    color: var(--accent-ink);
+    font: 600 16px/1 system-ui, sans-serif;
+    padding: 12px 18px;
+    border-radius: 999px;
+    cursor: pointer;
+  }
+  button:disabled { opacity: 0.6; cursor: wait; }
+  button.secondary {
+    background: transparent;
+    color: var(--accent);
+    border: 1px solid var(--accent);
+    margin-left: 8px;
+  }
+  button.danger {
+    background: transparent;
+    color: var(--danger);
+    border: 1px solid var(--danger);
+    margin-left: 8px;
+  }
+  button.retry-one { margin: 8px 0 0; }
+  #retry { margin-left: 0; }
+  #credentials button.secondary { margin-left: 0; }
+  .note { margin: 0 0 12px; color: var(--danger); font: 15px/1.4 system-ui, sans-serif; }
+  #queue { margin: 0 0 6px; font: 18px/1.45 "Iowan Old Style", Palatino, Georgia, serif; color: var(--ink); }
+  #queue.error { color: var(--danger); }
+  #models { margin: 0 0 8px; font: 14px/1.4 system-ui, sans-serif; color: var(--muted); }
+  ul.results { list-style: none; padding: 0; margin: 8px 0 0; }
+  ul.results li { border-top: 1px solid var(--line); padding: 10px 0; }
+  ul.results .meta { display: block; font: 12px/1.3 system-ui, sans-serif; letter-spacing: 0.03em; text-transform: uppercase; color: var(--muted); }
+  .facts { display: block; margin: 2px 0 0; font: 13px/1.4 system-ui, sans-serif; color: var(--muted); }
+  a.story-url { display: block; margin: 2px 0 0; font: 13px/1.35 ui-monospace, monospace; color: var(--accent); word-break: break-all; }
+  ul.results .fail { color: var(--danger); }
+  ul.results p { margin: 4px 0 0; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Article brief</h1>
+    <p>Summaries for Herald Fox. Each finished article links to its page.</p>
+  </header>
+  <section class="panel">
+    <label>Where things stand</label>
+    <p id="queue">Checking the queue…</p>
+    <p id="article" class="facts"></p>
+    <a id="article-url" class="story-url" hidden></a>
+    <p id="models"></p>
+    <button class="secondary" id="pause" type="button">Pause</button>
+    <button class="danger" id="stop" type="button">Stop</button>
+    <button class="secondary" id="retry" type="button">Retry</button>
+    <div style="height: 14px"></div>
+    <label>Results</label>
+    <ul id="results" class="results"></ul>
+  </section>
+  <section class="panel" id="credentials">
+    <label>Login</label>
+    <p id="credential-note" class="facts"></p>
+    <p class="facts">Change the username, the password, or both. Leave the new password blank to keep the current one. The browser can save the new login.</p>
+    <form method="post" action="/account" autocomplete="on">
+      <label for="account-username">Username</label>
+      <input id="account-username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" value="__USERNAME__" required>
+      <label for="account-current">Current password</label>
+      <input id="account-current" name="current_password" type="password" autocomplete="current-password" required>
+      <label for="account-password">New password</label>
+      <input id="account-password" name="password" type="password" autocomplete="new-password">
+      <label for="account-password-again">New password again</label>
+      <input id="account-password-again" name="password_again" type="password" autocomplete="new-password">
+      <button type="submit">Save login</button>
+    </form>
+    <form method="post" action="/logout">
+      <button class="secondary" type="submit">Sign out</button>
+    </form>
+  </section>
+</main>
+<script>
+const queue = document.querySelector("#queue");
+const articleLine = document.querySelector("#article");
+const articleUrl = document.querySelector("#article-url");
+const models = document.querySelector("#models");
+const results = document.querySelector("#results");
+const retry = document.querySelector("#retry");
+const pause = document.querySelector("#pause");
+const stop = document.querySelector("#stop");
+let queuePaused = false;
+let queueStopped = false;
+
+function channelName(value) {
+  return String(value || "").replace(/-/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
+function metaLine(item) {
+  const parts = [];
+  if (item.channel) parts.push(channelName(item.channel));
+  if (item.language) parts.push(String(item.language).toUpperCase());
+  if (item.publisher) parts.push(item.publisher);
+  if (item.published_at) parts.push(String(item.published_at).slice(0, 10));
+  return parts.join(" · ");
+}
+
+function heraldUrl(item) {
+  if (!item.id || !item.channel) return "";
+  const locale = String(item.language || "").toLowerCase() === "es" ? "/es" : "";
+  return "https://" + item.channel + ".heraldfox.com" + locale + "/article/" + item.id;
+}
+
+function isQueued(item, data) {
+  if (!item.id) return false;
+  const waiting = Array.isArray(data.forced) ? data.forced : [];
+  return waiting.indexOf(item.id) !== -1 || data.forcing === item.id;
+}
+
+function renderResults(items, data) {
+  results.replaceChildren();
+  if (!items || !items.length) {
+    const empty = document.createElement("li");
+    empty.textContent = "No articles have been finished yet.";
+    results.appendChild(empty);
+    return;
+  }
+  items.forEach((item) => {
+    const row = document.createElement("li");
+    const meta = document.createElement("span");
+    meta.className = "meta" + (item.ok ? "" : " fail");
+    meta.textContent = (item.ok ? "Saved" : "Failed") + (item.title ? " · " + item.title : "");
+    const facts = document.createElement("span");
+    facts.className = "facts";
+    facts.textContent = metaLine(item);
+    const url = heraldUrl(item);
+    const detail = document.createElement("p");
+    detail.textContent = item.detail || "";
+    row.appendChild(meta);
+    if (facts.textContent) row.appendChild(facts);
+    if (url) {
+      const link = document.createElement("a");
+      link.className = "story-url";
+      link.href = url;
+      link.textContent = url;
+      link.target = "_blank";
+      link.rel = "noopener";
+      row.appendChild(link);
+    }
+    if (item.detail) row.appendChild(detail);
+    const reason = String(item.detail || "").toLowerCase();
+    const finished = reason.includes("publisher refused")
+      || reason.includes("publisher login wall")
+      || reason.includes("proprietary source")
+      || reason.includes("robots.txt")
+      || reason.includes("rate limited (denied)");
+    if (!item.ok && item.id && item.retry !== false && !finished) {
+      const again = document.createElement("button");
+      again.className = "secondary retry-one";
+      again.type = "button";
+      const queued = isQueued(item, data || {});
+      again.textContent = queued ? "Queued" : "Retry this";
+      again.disabled = queued;
+      again.addEventListener("click", () => forceRetry(item, again));
+      row.appendChild(again);
+    }
+    results.appendChild(row);
+  });
+}
+
+function savedNote() {
+  if (new URLSearchParams(location.search).get("saved") !== "1") return;
+  const note = document.querySelector("#credential-note");
+  if (note) note.textContent = "Login saved. The browser can update its saved password.";
+  history.replaceState(null, "", "/");
+}
+
+async function refreshQueue() {
+  try {
+    const response = await fetch("/v1/state");
+    if (response.status === 401) {
+      location.assign("/");
+      return;
+    }
+    const data = await response.json();
+    queuePaused = Boolean(data.paused);
+    queueStopped = Boolean(data.stopped);
+    pause.textContent = queuePaused ? "Resume" : "Pause";
+    stop.textContent = queueStopped ? "Resume" : "Stop";
+    const failed = data.state === "idle" && data.last_error && !queuePaused && !queueStopped;
+    queue.textContent = data.headline || "Status is unknown.";
+    queue.classList.toggle("error", Boolean(failed));
+    models.textContent = data.model_line || "";
+    const current = {
+      id: data.article_id,
+      channel: data.article_channel,
+      language: data.article_language,
+      publisher: data.article_publisher,
+      published_at: data.article_published_at,
+    };
+    const live = metaLine(current);
+    const showLive = data.state === "working" || data.state === "completed";
+    articleLine.textContent = showLive && live ? live : "";
+    const currentUrl = showLive ? heraldUrl(current) : "";
+    if (currentUrl) {
+      articleUrl.hidden = false;
+      articleUrl.href = currentUrl;
+      articleUrl.textContent = currentUrl;
+    } else {
+      articleUrl.hidden = true;
+      articleUrl.removeAttribute("href");
+      articleUrl.textContent = "";
+    }
+    renderResults(data.results, data);
+  } catch (error) {
+    queue.textContent = "Could not read the queue.";
+    queue.classList.add("error");
+  }
+}
+
+stop.addEventListener("click", async () => {
+  stop.disabled = true;
+  pause.disabled = true;
+  try {
+    const response = await fetch("/v1/stop", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ stopped: !queueStopped }),
+    });
+    if (response.status === 401) {
+      location.assign("/");
+      return;
+    }
+    const data = await response.json();
+    if (!response.ok) {
+      queue.textContent = data.error || "Stop was not accepted.";
+      queue.classList.add("error");
+      return;
+    }
+    queueStopped = Boolean(data.stopped);
+    stop.textContent = queueStopped ? "Resume" : "Stop";
+    queue.textContent = queueStopped
+      ? "Stopped. The model is unloading, and the article in progress will run again."
+      : "Resumed. Checking the queue again.";
+    queue.classList.remove("error");
+    setTimeout(refreshQueue, 800);
+  } catch (error) {
+    queue.textContent = "Could not reach the summary service on this computer.";
+    queue.classList.add("error");
+  } finally {
+    stop.disabled = false;
+    pause.disabled = false;
+  }
+});
+
+pause.addEventListener("click", async () => {
+  pause.disabled = true;
+  try {
+    const response = await fetch("/v1/pause", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paused: !queuePaused }),
+    });
+    if (response.status === 401) {
+      location.assign("/");
+      return;
+    }
+    const data = await response.json();
+    if (!response.ok) {
+      queue.textContent = data.error || "Pause was not accepted.";
+      queue.classList.add("error");
+      return;
+    }
+    queuePaused = Boolean(data.paused);
+    pause.textContent = queuePaused ? "Resume" : "Pause";
+    queue.textContent = queuePaused
+      ? "Paused. The article already running will finish."
+      : "Resumed. Checking the queue again.";
+    queue.classList.remove("error");
+    setTimeout(refreshQueue, 800);
+  } catch (error) {
+    queue.textContent = "Could not reach the summary service on this computer.";
+    queue.classList.add("error");
+  } finally {
+    pause.disabled = false;
+  }
+});
+
+async function forceRetry(item, button) {
+  button.disabled = true;
+  button.textContent = "Queuing…";
+  try {
+    const response = await fetch("/v1/force", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: item.id }),
+    });
+    if (response.status === 401) {
+      location.assign("/");
+      return;
+    }
+    const data = await response.json();
+    if (!response.ok) {
+      button.textContent = "Retry this";
+      button.disabled = false;
+      queue.textContent = data.error || "Could not queue that article.";
+      queue.classList.add("error");
+      return;
+    }
+    button.textContent = "Queued";
+    queue.textContent = "That article will run next, ahead of the queue.";
+    queue.classList.remove("error");
+  } catch (error) {
+    button.textContent = "Retry this";
+    button.disabled = false;
+    queue.textContent = "Could not reach the summary service on this computer.";
+    queue.classList.add("error");
+  }
+}
+
+retry.addEventListener("click", async () => {
+  retry.disabled = true;
+  try {
+    const response = await fetch("/v1/retry", { method: "POST" });
+    if (response.status === 401) {
+      location.assign("/");
+      return;
+    }
+    if (!response.ok) {
+      queue.textContent = "Retry was not accepted.";
+      queue.classList.add("error");
+      return;
+    }
+    queue.textContent = "Retry requested. Checking the queue again.";
+    queue.classList.remove("error");
+    setTimeout(refreshQueue, 1500);
+  } catch (error) {
+    queue.textContent = "Could not reach the summary service on this computer.";
+    queue.classList.add("error");
+  } finally {
+    retry.disabled = false;
+  }
+});
+savedNote();
+refreshQueue();
+setInterval(refreshQueue, 5000);
+</script>
+</body>
+</html>

@@ -1,0 +1,1552 @@
+"""Pull article work from Herald Fox partner endpoints and write the result back."""
+
+import json
+import logging
+import os
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+from brief import activity, config, engines, jobs
+from brief.article import document_from_request
+from brief.summarize import SummaryError
+
+
+log = logging.getLogger("brief")
+
+_KEEP = object()
+
+MAX_CONTENT = 500_000
+MAX_SUMMARY = 4_000
+RETRY_SECONDS = 120
+DEFAULT_ARTICLE_DAYS = 3
+LIST_PAGE = 100
+MAX_LIST_PAGES = 40
+
+
+class EndpointError(Exception):
+    pass
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise EndpointError("The endpoint redirected the request")
+
+
+def _now_iso():
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def _root(root):
+    return Path(root) if root is not None else config.CONFIG_DIR
+
+
+def _safe(value, label):
+    text = str(value or "")
+    if not text or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_" for ch in text):
+        raise EndpointError(f"Unsafe {label}")
+    return text
+
+
+def check_base_url(url):
+    parsed = urllib.parse.urlparse(url.strip())
+    host = parsed.hostname or ""
+    if parsed.scheme == "https" and host:
+        return parsed.geturl().rstrip("/")
+    if parsed.scheme == "http" and host in {"127.0.0.1", "localhost"}:
+        return parsed.geturl().rstrip("/")
+    raise EndpointError("Endpoint URL must be https, or http on localhost")
+
+
+def default_config():
+    return {"poll_seconds": 60, "empty_polls": 3, "batch_limit": 8, "endpoints": []}
+
+
+def load_config(root=None):
+    path = _root(root) / "endpoints.json"
+    if not path.exists():
+        return default_config()
+    mode = path.stat().st_mode
+    if mode & 0o077:
+        os.chmod(path, 0o600)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise EndpointError("endpoints.json is not valid JSON") from exc
+    if not isinstance(data, dict):
+        raise EndpointError("endpoints.json must be an object")
+    poll_seconds = int(data.get("poll_seconds") or 60)
+    empty_polls = int(data.get("empty_polls") or 3)
+    batch_limit = int(data.get("batch_limit") or 8)
+    endpoints = []
+    for item in data.get("endpoints") or []:
+        if not isinstance(item, dict):
+            raise EndpointError("Each endpoint must be an object")
+        endpoints.append(
+            {
+                "name": _safe(item.get("name"), "endpoint name"),
+                "base_url": check_base_url(str(item.get("base_url") or "")),
+                "token": str(item.get("token") or ""),
+                "industry": (item.get("industry") or "") or None,
+                "language": (item.get("language") or "") or None,
+                "status": item.get("status") or "published",
+            }
+        )
+        if not endpoints[-1]["token"]:
+            raise EndpointError(f"Endpoint {endpoints[-1]['name']} has no token")
+    return {
+        "poll_seconds": max(15, poll_seconds),
+        "empty_polls": max(1, empty_polls),
+        "batch_limit": min(20, max(1, batch_limit)),
+        "endpoints": endpoints,
+    }
+
+
+def save_config(data, root=None):
+    root_path = _root(root)
+    root_path.mkdir(parents=True, exist_ok=True)
+    os.chmod(root_path, 0o700)
+    path = root_path / "endpoints.json"
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def add_endpoint(name, base_url, token, *, industry=None, language=None, status="published", root=None):
+    data = load_config(root) if (_root(root) / "endpoints.json").exists() else default_config()
+    entry = {
+        "name": _safe(name, "endpoint name"),
+        "base_url": check_base_url(base_url),
+        "token": token.strip(),
+        "industry": industry or None,
+        "language": language or None,
+        "status": status or "published",
+    }
+    if not entry["token"]:
+        raise EndpointError("A token is required")
+    if entry["language"] not in {None, "en", "es"}:
+        raise EndpointError("language must be en or es")
+    data["endpoints"] = [item for item in data["endpoints"] if item["name"] != entry["name"]]
+    data["endpoints"].append(entry)
+    save_config(data, root)
+    return entry["name"]
+
+
+def remove_endpoint(name, root=None):
+    data = load_config(root) if (_root(root) / "endpoints.json").exists() else default_config()
+    data["endpoints"] = [item for item in data["endpoints"] if item["name"] != name]
+    save_config(data, root)
+
+
+def _retry_header(headers):
+    if headers is None:
+        return None
+    raw = headers.get("Retry-After")
+    if not raw:
+        return None
+    try:
+        return max(1, int(str(raw).strip()))
+    except (TypeError, ValueError):
+        return None
+
+
+def partner_request(method, url, token, payload=None, timeout=20):
+    opener = urllib.request.build_opener(_NoRedirect)
+    headers = {"X-API-Key": token, "Accept": "application/json"}
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            raw = response.read()
+            body = json.loads(raw.decode("utf-8")) if raw else {}
+            retry = _retry_header(response.headers)
+            if response.status == 202 and not retry:
+                retry = 30
+            return {"status": response.status, "data": body, "retry_after": retry, "error": None}
+    except EndpointError as exc:
+        return {"status": 0, "data": None, "retry_after": None, "error": str(exc)}
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", "replace")
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            parsed = {}
+        detail = str(parsed.get("detail") or "")[:300] if isinstance(parsed, dict) else ""
+        retry = None
+        if exc.code == 429:
+            try:
+                retry = max(1, int(exc.headers.get("Retry-After") or "60"))
+            except (TypeError, ValueError):
+                retry = 60
+        return {
+            "status": exc.code,
+            "data": parsed if isinstance(parsed, dict) else {},
+            "retry_after": retry,
+            "error": detail or f"HTTP {exc.code}",
+        }
+    except Exception as exc:
+        return {"status": 0, "data": None, "retry_after": None, "error": str(exc)[:300]}
+
+
+def _data(result):
+    body = result.get("data") or {}
+    if isinstance(body, dict) and isinstance(body.get("data"), (dict, list)):
+        return body["data"]
+    return body
+
+
+def _list_url(endpoint, processing, limit, cursor=None, source_text=None):
+    params = {
+        "processing": processing,
+        "status": endpoint.get("status") or "published",
+        "limit": str(limit),
+    }
+    if endpoint.get("industry"):
+        params["industry"] = endpoint["industry"]
+    if endpoint.get("language"):
+        params["language"] = endpoint["language"]
+    if source_text:
+        params["source_text"] = source_text
+    if cursor:
+        params["cursor"] = cursor
+    return endpoint["base_url"].rstrip("/") + "/v1/partner/articles?" + urllib.parse.urlencode(params)
+
+
+def _article_url(endpoint, article_id):
+    return endpoint["base_url"].rstrip("/") + "/v1/partner/articles/" + _safe(article_id, "article id")
+
+
+FINAL_SOURCE = {"blocked", "failed", "skipped"}
+
+
+def needs_fetch(article):
+    """True when the list row says Herald Fox has not stored the page text."""
+    if "source_text_status" not in article:
+        return False
+    return article.get("source_text_status") in (None, "", "none", "expired")
+
+
+def _source_text_url(endpoint, article_id, *, refresh=False, defer=False):
+    url = _article_url(endpoint, article_id) + "/source-text"
+    params = {}
+    if refresh:
+        params["refresh"] = "true"
+    if defer:
+        params["defer"] = "true"
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+    return url
+
+
+def _cooldown_path(root):
+    return _root(root) / "cooldown.json"
+
+
+def load_cooldown(root):
+    path = _cooldown_path(root)
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_cooldown(root, data):
+    path = _cooldown_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _published_epoch(article):
+    raw = article.get("published_at") or article.get("fetched_at")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip().replace("Z", "+00:00")
+    try:
+        stamp = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return stamp.timestamp()
+
+
+def article_max_age(settings=None):
+    """Seconds after publication during which an article may be parsed or summarized."""
+    days = DEFAULT_ARTICLE_DAYS
+    if settings is not None:
+        days = getattr(settings, "article_max_age_days", DEFAULT_ARTICLE_DAYS)
+    try:
+        days = int(days)
+    except (TypeError, ValueError):
+        days = DEFAULT_ARTICLE_DAYS
+    return max(1, days) * 86400
+
+
+def article_too_old(article, now, max_age):
+    """True when the article was published longer ago than the configured window."""
+    published = _published_epoch(article)
+    if published is None:
+        return False
+    return now - published > max_age
+
+
+def cooling(cooldown, article_id, now):
+    row = cooldown.get(str(article_id)) or {}
+    try:
+        return float(row.get("until") or 0) > now
+    except (TypeError, ValueError):
+        return False
+
+
+def retryable(cooldown, article, now, max_age):
+    """Work is admissible only while the article is inside the age window."""
+    article_id = article.get("id")
+    if not article_id or cooling(cooldown, article_id, now):
+        return False
+    if article_too_old(article, now, max_age):
+        return False
+    return True
+
+
+def strike(cooldown, article_id, now, *, summary=False):
+    key = str(article_id)
+    row = cooldown.get(key) or {"attempts": 0, "until": 0}
+    attempts = int(row.get("attempts") or 0) + 1
+    if summary:
+        wait = RETRY_SECONDS
+    else:
+        wait = 3600 if attempts >= 3 else RETRY_SECONDS
+    cooldown[key] = {"attempts": attempts, "until": now + wait, "summary": bool(summary)}
+    return cooldown[key]
+
+
+def hold(cooldown, article_id, now, seconds=RETRY_SECONDS):
+    """Pause one article without counting a summary failure."""
+    key = str(article_id)
+    row = dict(cooldown.get(key) or {"attempts": 0, "until": 0})
+    try:
+        until = float(row.get("until") or 0)
+    except (TypeError, ValueError):
+        until = 0
+    row["until"] = max(until, now + seconds)
+    cooldown[key] = row
+    return row
+
+
+def choose_batch(groups, cooldown, now, limit, max_age=None):
+    """Prefer text Herald Fox already holds. Ask for a page only when that text is missing."""
+    if max_age is None:
+        max_age = article_max_age()
+    summaries = []
+    fetches = []
+    for group in groups:
+        endpoint = group["endpoint"]
+        for article in group.get("ready") or []:
+            if retryable(cooldown, article, now, max_age):
+                summaries.append((endpoint, article, "ready"))
+        for article in group.get("parsed") or []:
+            if retryable(cooldown, article, now, max_age):
+                summaries.append((endpoint, article, "parsed"))
+        for article in group.get("new") or []:
+            if not retryable(cooldown, article, now, max_age):
+                continue
+            if needs_fetch(article):
+                fetches.append((endpoint, article, "fetch"))
+            else:
+                summaries.append((endpoint, article, "new"))
+    if summaries:
+        return "summarize", summaries[:limit]
+    if fetches:
+        return "fetch", fetches[: min(limit, 4)]
+    return None, []
+
+
+def _outbox_path(root, endpoint_name, article_id):
+    folder = _root(root) / "outbox" / _safe(endpoint_name, "endpoint name")
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / f"{_safe(article_id, 'article id')}.json"
+
+
+def stage_result(root, endpoint_name, article_id, body):
+    path = _outbox_path(root, endpoint_name, article_id)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(
+        json.dumps({"endpoint": endpoint_name, "id": article_id, "body": body}) + "\n",
+        encoding="utf-8",
+    )
+    os.replace(tmp, path)
+    return path
+
+
+def _pending_files(root):
+    folder = _root(root) / "outbox"
+    if not folder.exists():
+        return []
+    return sorted(path for path in folder.glob("*/*.json") if path.is_file())
+
+
+def flush_outbox(root, endpoints, transport):
+    """Post saved results. A 2xx or a stale 409 removes the file. Returns (left, retry_after)."""
+    by_name = {item["name"]: item for item in endpoints}
+    left = 0
+    for path in _pending_files(root):
+        try:
+            item = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            left += 1
+            continue
+        endpoint = by_name.get(item.get("endpoint"))
+        if endpoint is None:
+            left += 1
+            continue
+        result = _send(endpoint, item["id"], item["body"], transport)
+        if result.get("retry_after"):
+            return left + 1, result["retry_after"]
+        if 200 <= int(result.get("status") or 0) < 300:
+            path.unlink(missing_ok=True)
+            continue
+        if result.get("status") == 409:
+            retried = _retry_revision(endpoint, item, transport)
+            if retried and 200 <= int(retried.get("status") or 0) < 300:
+                path.unlink(missing_ok=True)
+                continue
+            path.unlink(missing_ok=True)
+            continue
+        left += 1
+    return left, None
+
+
+_TERMINAL_MARKS = (
+    "publisher login wall",
+    "publisher paywall",
+    "publisher refused",
+    "proprietary",
+    "robots.txt",
+    "rate limited (denied)",
+)
+
+
+def _refused(article):
+    error = str((article or {}).get("source_text_error") or "").lower()
+    return any(mark in error for mark in _TERMINAL_MARKS)
+
+
+def _summary_payload(body):
+    return {
+        key: body[key]
+        for key in ("summary", "summary_language", "expected_revision")
+        if body.get(key) is not None
+    }
+
+
+def _send(endpoint, article_id, body, transport):
+    payload = body
+    if isinstance(body, dict) and body.get("summary"):
+        fresh = _get_detail(endpoint, article_id, transport)
+        if isinstance(fresh, dict) and fresh.get("retry_after") and "title" not in fresh:
+            return fresh
+        if isinstance(fresh, dict):
+            if str(fresh.get("status") or "published") != "published":
+                raise ValueError("The article is no longer published")
+            if str(fresh.get("summary") or "").strip():
+                return {"status": 200, "data": {"data": fresh}, "retry_after": None, "error": None}
+            payload = _summary_payload(body)
+            if fresh.get("revision") is not None:
+                payload["expected_revision"] = int(fresh["revision"])
+    elif isinstance(body, dict) and body.get("content"):
+        return {"status": 200, "data": {}, "retry_after": None, "error": None}
+    return transport("PATCH", _article_url(endpoint, article_id), endpoint["token"], payload)
+
+
+def _retry_revision(endpoint, item, transport):
+    detail = transport("GET", _article_url(endpoint, item["id"]), endpoint["token"], None)
+    if detail.get("status") != 200:
+        return None
+    fresh = _data(detail)
+    if not isinstance(fresh, dict):
+        return None
+    if fresh.get("processing") in {"ready", "summarized"} or str(fresh.get("summary") or "").strip():
+        return {"status": 200, "data": fresh, "retry_after": None, "error": None}
+    if str(fresh.get("status") or "published") != "published":
+        return {"status": 200, "data": fresh, "retry_after": None, "error": None}
+    body = _summary_payload(item["body"]) if item["body"].get("summary") else dict(item["body"])
+    try:
+        body["expected_revision"] = int(fresh["revision"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return _send(endpoint, item["id"], body, transport)
+
+
+def default_summarize(settings, document, language):
+    from brief.article import build_article
+
+    built = build_article(settings, document, [language])
+    return built["summaries"][language], built["summary_status"][language]
+
+
+def _document_from_detail(detail, language):
+    document = document_from_request(
+        {
+            "title": detail.get("title") or "",
+            "url": detail.get("url") or "",
+            "content": detail.get("content") or detail.get("excerpt") or "",
+            "publisher": detail.get("publisher") or "",
+            "published_at": detail.get("published_at"),
+            "language": language,
+        }
+    )
+    if document is None:
+        raise ValueError("The article has no stored text")
+    return document
+
+
+def _summary_body(article, language, summary, content=None):
+    """The partner write is the summary only. Source text stays on this computer."""
+    del content
+    if not summary or len(summary) > MAX_SUMMARY:
+        raise ValueError("The summary is empty or too long for the partner API")
+    return {
+        "summary": summary,
+        "summary_language": language,
+        "expected_revision": int(article["revision"]),
+    }
+
+
+def _progress(settings, step, article):
+    activity.set_poll(
+        step=step,
+        article_title=(article.get("title") or "")[:180] or None,
+        article_id=str(article.get("id") or "") or None,
+        article_channel=(article.get("industry") or "")[:80] or None,
+        article_language=(article.get("language") or "")[:8] or None,
+        article_publisher=(article.get("publisher") or "")[:120] or None,
+        article_published_at=(article.get("published_at") or "")[:40] or None,
+    )
+    try:
+        activity.view(settings)
+    except Exception:
+        log.exception("could not publish progress")
+
+
+def _record(article, task, ok, detail, retry=True, root=None):
+    from brief.standing import add_result
+
+    add_result(
+        ok=ok,
+        title=article.get("title"),
+        task=task,
+        detail=detail,
+        article_id=str(article.get("id") or "") or None,
+        channel=article.get("industry"),
+        language=article.get("language"),
+        publisher=article.get("publisher"),
+        published_at=article.get("published_at"),
+        retry=retry,
+        root=root,
+    )
+
+
+def _source_problem(fresh):
+    detail = (fresh or {}).get("source_text_error") or (fresh or {}).get("source_text_status") or "no text"
+    return f"Herald Fox could not fetch the article: {detail}"
+
+
+def _good_text(fresh):
+    text = str((fresh or {}).get("source_text") or "").strip()
+    status = str((fresh or {}).get("source_text_status") or "")
+    if len(text) < 40:
+        return False
+    if "source_text_status" in (fresh or {}) and status not in {"ok", ""}:
+        return False
+    return True
+
+
+def _wait(seconds):
+    try:
+        seconds = int(seconds)
+    except (TypeError, ValueError):
+        seconds = 30
+    return {"_wait": True, "retry_after": max(5, seconds)}
+
+
+def _post_source(endpoint, article_id, transport, *, refresh=False, defer=False):
+    url = _source_text_url(endpoint, article_id, refresh=refresh, defer=defer)
+    if transport is partner_request:
+        return partner_request("POST", url, endpoint["token"], None, timeout=90)
+    return transport("POST", url, endpoint["token"], None)
+
+
+def _get_detail(endpoint, article_id, transport):
+    result = transport("GET", _article_url(endpoint, article_id), endpoint["token"], None)
+    if result.get("retry_after") and int(result.get("status") or 0) != 200:
+        return result
+    if int(result.get("status") or 0) != 200:
+        raise ValueError(result.get("error") or "Could not read the article")
+    fresh = _data(result)
+    if not isinstance(fresh, dict):
+        raise ValueError("The article detail was not an object")
+    return fresh
+
+
+def _load_source(endpoint, article, transport, mode="auto"):
+    """Text Herald Fox already holds, or one request for text it does not.
+
+    `auto` asks once with defer when the text is missing and the last outcome
+    allows another try. A stored result is read. `again` is the operator retry
+    of a failed article.
+    """
+    status = article.get("source_text_status") if "source_text_status" in article else None
+    if _good_text(article):
+        return article
+    if status == "ok" or mode == "stored":
+        fresh = _get_detail(endpoint, article["id"], transport)
+        if isinstance(fresh, dict) and fresh.get("retry_after") and "title" not in fresh:
+            return fresh
+        if _good_text(fresh):
+            return fresh
+        raise ValueError(_source_problem(fresh if isinstance(fresh, dict) else {}))
+    if status == "pending" and mode != "again":
+        return _wait(30)
+    if status in {"blocked", "skipped"} and mode != "again":
+        return {"_terminal": status, "article": article}
+    if status == "failed" and mode != "again":
+        return {"_terminal": status, "article": article}
+    if status == "expired" and mode != "again":
+        fresh = _get_detail(endpoint, article["id"], transport)
+        if isinstance(fresh, dict) and fresh.get("retry_after") and "title" not in fresh:
+            return fresh
+        if not isinstance(fresh, dict) or _refused(fresh):
+            return {"_terminal": "failed", "article": fresh if isinstance(fresh, dict) else article}
+        if _good_text(fresh):
+            return fresh
+    result = _post_source(
+        endpoint,
+        article["id"],
+        transport,
+        refresh=mode == "again",
+        defer=mode == "auto",
+    )
+    if result.get("retry_after") and int(result.get("status") or 0) not in (200, 202):
+        return result
+    status_code = int(result.get("status") or 0)
+    if status_code == 202:
+        return _wait_for(result)
+    if status_code != 200:
+        fresh = _data(result)
+        if isinstance(fresh, dict) and fresh.get("source_text_status"):
+            return _classify_source(fresh, result.get("retry_after"))
+        raise ValueError(result.get("error") or f"Herald Fox returned HTTP {status_code}")
+    fresh = _data(result)
+    if not isinstance(fresh, dict):
+        raise ValueError("Herald Fox did not return the article")
+    return _classify_source(fresh, result.get("retry_after"))
+
+
+def _seconds_until(stamp):
+    if not stamp:
+        return None
+    text = str(stamp).strip().replace("Z", "+00:00")
+    try:
+        when = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return max(0, int(when.timestamp() - time.time()))
+
+
+def _wait_for(result):
+    """Wait until the later of Retry-After and the server's next attempt."""
+    waits = []
+    header = (result or {}).get("retry_after")
+    if header:
+        waits.append(int(header))
+    fresh = _data(result) if isinstance((result or {}).get("data"), dict) else None
+    if isinstance(fresh, dict):
+        later = _seconds_until(fresh.get("source_text_next_attempt_at"))
+        if later:
+            waits.append(later)
+    return _wait(max(waits) if waits else 30)
+
+
+def _classify_source(fresh, retry_after=None):
+    """Turn one source-text payload into text, a wait, or a final refusal."""
+    status = str(fresh.get("source_text_status") or "")
+    if status == "pending":
+        return _wait(retry_after or _seconds_until(fresh.get("source_text_next_attempt_at")) or 30)
+    if status in {"blocked", "skipped", "failed"}:
+        return {"_terminal": status, "article": fresh}
+    if _good_text(fresh):
+        return fresh
+    raise ValueError(_source_problem(fresh))
+
+
+def _document_from_source(article, fresh):
+    text = str(fresh.get("source_text") or "")
+    return {
+        "title": (article.get("title") or fresh.get("title") or "")[:300],
+        "url": article.get("url") or fresh.get("url") or "",
+        "publisher": article.get("publisher") or fresh.get("publisher") or "",
+        "published_at": article.get("published_at") or fresh.get("published_at"),
+        "language": str(article.get("language") or fresh.get("language") or "").lower(),
+        "text": text,
+        "excerpt": text[:280],
+    }
+
+
+def _take_article(loaded, article):
+    """Use the detail Herald Fox returned, and keep the queue's article id."""
+    if not isinstance(loaded, dict):
+        raise ValueError("Herald Fox did not return the article")
+    if loaded.get("_wait") or loaded.get("_terminal"):
+        return loaded
+    if loaded.get("retry_after") and "title" not in loaded and "source_text" not in loaded:
+        return loaded
+    merged = dict(article)
+    merged.update({key: value for key, value in loaded.items() if value is not None})
+    merged["id"] = article.get("id") or loaded.get("id")
+    return merged
+
+
+def _handle_one(settings, endpoint, article, source, root, transport, summarize_fn, ensure=None):
+    from brief import jobs
+
+    jobs.checkpoint()
+    language = str(article.get("language") or "").lower()
+    if language not in {"en", "es"}:
+        raise ValueError("The article language is not en or es")
+    if source == "parsed":
+        _progress(settings, "reading", article)
+        detail = transport("GET", _article_url(endpoint, article["id"]), endpoint["token"], None)
+        if detail.get("retry_after"):
+            return detail
+        if detail.get("status") != 200:
+            raise ValueError(detail.get("error") or "Could not read the article")
+        fresh = _data(detail)
+        if not isinstance(fresh, dict):
+            raise ValueError("The article detail was not an object")
+        jobs.checkpoint()
+        _progress(settings, "summarizing", fresh if fresh.get("title") else article)
+        fresh.setdefault("revision", article.get("revision"))
+        language = str(fresh.get("language") or language).lower()
+        document = _document_from_detail(fresh, language)
+        summary, status = summarize_fn(settings, document, language)
+        if status != "ok":
+            raise ValueError(f"summary failed the checker: {status}")
+        article = fresh
+        body = _summary_body(fresh, language, summary, None)
+    elif source == "summarized":
+        _progress(settings, "reading", article)
+        if article.get("source_text_status") == "ok" or _good_text(article):
+            fresh = article if _good_text(article) else _get_detail(endpoint, article["id"], transport)
+        elif "source_text_status" in article:
+            raise ValueError(_source_problem(article))
+        else:
+            fresh = _load_source(endpoint, article, transport, "now")
+        fresh = _take_article(fresh, article)
+        if fresh.get("_wait"):
+            return {"status": 202, "retry_after": fresh["retry_after"], "error": None, "data": {}}
+        if fresh.get("retry_after") and "source_text" not in fresh:
+            return fresh
+        text = str(fresh.get("source_text") or "")[:MAX_CONTENT]
+        if len(text) < 40:
+            raise ValueError(_source_problem(fresh))
+        revision = fresh.get("revision", article.get("revision"))
+        body = {"content": text, "expected_revision": int(revision)}
+        article = fresh
+    else:
+        _progress(settings, "reading", article)
+        if source == "ready":
+            mode = "stored"
+        elif source == "new":
+            mode = "now"
+        else:
+            mode = article.get("_fetch") or "auto"
+        fresh = _take_article(_load_source(endpoint, article, transport, mode), article)
+        if fresh.get("_terminal"):
+            return fresh
+        if fresh.get("_wait"):
+            return {"status": 202, "retry_after": fresh["retry_after"], "error": None, "data": {}}
+        if fresh.get("retry_after") and "source_text" not in fresh and "title" not in fresh:
+            return fresh
+        document = _document_from_source(article, fresh)
+        document["language"] = language
+        if len(str(document.get("text") or "").split()) < 12 and len(str(document.get("text") or "")) < 80:
+            raise ValueError("The article text is too thin to summarize")
+        article = dict(article)
+        if fresh.get("revision") is not None:
+            article["revision"] = fresh.get("revision")
+        jobs.checkpoint()
+        if source == "fetch" and ensure is not None:
+            ensure(settings, "main")
+        _progress(settings, "summarizing", article)
+        summary, status = summarize_fn(settings, document, language)
+        if status != "ok":
+            raise ValueError(f"summary failed the checker: {status}")
+        body = _summary_body(article, language, summary, document.get("text") or "")
+    jobs.checkpoint()
+    _progress(settings, "writing", article)
+    stage_result(root, endpoint["name"], article["id"], body)
+    result = _send(endpoint, article["id"], body, transport)
+    if 200 <= int(result.get("status") or 0) < 300 or result.get("status") == 409:
+        if result.get("status") == 409:
+            retried = _retry_revision(endpoint, {"id": article["id"], "body": body}, transport)
+            if retried and 200 <= int(retried.get("status") or 0) < 300:
+                _outbox_path(root, endpoint["name"], article["id"]).unlink(missing_ok=True)
+                _record(article, source, True, body.get("summary") or "Saved the article text.", root=root)
+                return retried
+        else:
+            _outbox_path(root, endpoint["name"], article["id"]).unlink(missing_ok=True)
+            _record(article, source, True, body.get("summary") or "Saved the article text.", root=root)
+    return result
+
+
+def _page(result):
+    body = result.get("data") or {}
+    if isinstance(body, dict) and isinstance(body.get("data"), list):
+        meta = body.get("meta") if isinstance(body.get("meta"), dict) else {}
+        return body["data"], meta.get("next_cursor") or None
+    if isinstance(body, list):
+        return body, None
+    return [], None
+
+
+def _walk(endpoint, processing, transport, cooldown, now, want, max_age, source_text=None):
+    """Read oldest-first pages until enough articles are still worth doing."""
+    found = []
+    cursor = None
+    for _page_number in range(MAX_LIST_PAGES):
+        result = transport(
+            "GET",
+            _list_url(endpoint, processing, LIST_PAGE, cursor, source_text=source_text),
+            endpoint["token"],
+            None,
+        )
+        if result.get("retry_after") or result.get("status") != 200:
+            return found, result
+        rows, cursor = _page(result)
+        for article in rows:
+            if isinstance(article, dict) and retryable(cooldown, article, now, max_age):
+                found.append(article)
+                if len(found) >= want:
+                    return found, None
+        if not cursor or not rows:
+            return found, None
+    return found, None
+
+
+def _collect(endpoints, transport, limit, cooldown, now, max_age=None):
+    if max_age is None:
+        max_age = article_max_age()
+    groups = []
+    for endpoint in endpoints:
+        group = {"endpoint": endpoint, "parsed": [], "ready": [], "new": [], "summarized": [], "error": None}
+        remaining = limit
+        plan = (
+            ("parsed", "parsed", None),
+            ("ready", "new", "ok"),
+            ("new", "new", "none"),
+        )
+        for source, processing, source_text in plan:
+            if source == "new" and (group["parsed"] or group["ready"]):
+                break
+            if remaining <= 0:
+                break
+            rows, problem = _walk(
+                endpoint,
+                processing,
+                transport,
+                cooldown,
+                now,
+                remaining if source != "new" else min(remaining, 4),
+                max_age,
+                source_text=source_text,
+            )
+            if problem and (problem.get("retry_after") or problem.get("status") != 200):
+                if problem.get("retry_after"):
+                    return groups, problem
+                group["error"] = problem.get("error") or f"HTTP {problem.get('status')}"
+                break
+            group[source] = rows
+            remaining -= len(rows)
+        groups.append(group)
+    return groups, None
+
+
+def _misleading(detail):
+    text = (detail or "").strip()
+    if text.startswith("Herald Fox is still reading"):
+        return True
+    return text in {
+        "Herald Fox could not fetch the article",
+        "Herald Fox could not fetch the article: no text",
+    }
+
+
+def reconcile_results(root, endpoints, transport):
+    """Replace a bare fetch failure with the server's real state. A wait is removed."""
+    from brief.standing import drop_result, recent_results
+
+    if not endpoints:
+        return
+    endpoint = endpoints[0]
+    for item in recent_results(root, limit=20):
+        if item.get("ok") or not item.get("id") or not _misleading(item.get("detail") or ""):
+            continue
+        try:
+            fresh = _get_detail(endpoint, item["id"], transport)
+        except ValueError:
+            continue
+        if not isinstance(fresh, dict) or (fresh.get("retry_after") and "title" not in fresh):
+            return
+        status = fresh.get("source_text_status")
+        if status in (None, "", "pending", "ok", "expired"):
+            drop_result(item["id"], root=root)
+            continue
+        if status in {"blocked", "skipped", "failed"}:
+            from brief.standing import replace_result
+
+            replace_result(
+                item["id"],
+                detail=_source_problem(fresh),
+                retry=status == "failed",
+                root=root,
+            )
+
+
+def _remember(persist, settings, **fields):
+    activity.set_poll(**fields)
+    persist(settings)
+
+
+def poll_once(
+    settings,
+    phase,
+    *,
+    root=None,
+    persist=None,
+    transport=None,
+    summarize_fn=None,
+    ensure=None,
+    stop_models=None,
+    now=None,
+):
+    """One idle pass. Returns how many seconds to wait before the next pass."""
+    root = _root(root)
+    persist = persist or activity.view
+    transport = transport or partner_request
+    summarize_fn = summarize_fn or default_summarize
+    ensure = ensure or engines.ensure
+    stop_models = stop_models or engines.stop_all
+    now = time.time() if now is None else now
+    if phase.get("state") != "idle":
+        return 2
+    if jobs.yield_requested():
+        return 2
+    if queue_stopped(root):
+        _remember(persist, settings, stopped=True, sleep_armed=False, empty_polls=0, step=None)
+        try:
+            stop_models()
+        except Exception:
+            log.exception("could not stop model servers while stopped")
+        return 5
+    forced = take_force(root)
+    if forced:
+        return _forced_pass(
+            settings,
+            forced,
+            root=root,
+            persist=persist,
+            transport=transport,
+            summarize_fn=summarize_fn,
+            ensure=ensure,
+        )
+    if queue_paused(root):
+        _remember(persist, settings, paused=True, sleep_armed=False, empty_polls=0)
+        try:
+            stop_models()
+        except Exception:
+            log.exception("could not stop model servers while paused")
+        return 5
+    try:
+        cfg = load_config(root)
+    except EndpointError as exc:
+        _remember(persist, settings, last_error=str(exc), last_poll=_now_iso())
+        log.warning("%s", exc)
+        return 60
+    _remember(
+        persist,
+        settings,
+        empty_target=cfg["empty_polls"],
+        last_poll=_now_iso(),
+        last_error=None,
+    )
+    left, retry = flush_outbox(root, cfg["endpoints"], transport)
+    _remember(persist, settings, outbox=left)
+    if retry:
+        _remember(persist, settings, empty_polls=0, sleep_armed=False, last_error="endpoint asked to slow down")
+        return retry
+    if left:
+        _remember(persist, settings, empty_polls=0, sleep_armed=False, last_error="a result is still waiting to be sent")
+        return cfg["poll_seconds"]
+    try:
+        reconcile_results(root, cfg["endpoints"], transport)
+    except Exception:
+        log.exception("could not correct a fetch result")
+    cooldown = load_cooldown(root)
+    max_age = article_max_age(settings)
+    groups, limited = _collect(cfg["endpoints"], transport, cfg["batch_limit"], cooldown, now, max_age)
+    if limited and limited.get("retry_after"):
+        _remember(persist, settings, empty_polls=0, sleep_armed=False, last_error="endpoint asked to slow down")
+        return limited["retry_after"]
+    errors = [group["error"] for group in groups if group.get("error")]
+    if errors:
+        _remember(persist, settings, last_error=errors[0])
+    task, items = choose_batch(groups, cooldown, now, cfg["batch_limit"], max_age)
+    if not items:
+        count = int(activity.poll_state()["empty_polls"]) + 1
+        armed = count >= cfg["empty_polls"]
+        _remember(persist, settings, empty_polls=count, sleep_armed=armed, outbox=0)
+        if armed and count == cfg["empty_polls"]:
+            stop_models()
+            if not cfg["endpoints"]:
+                log.info("no endpoints configured; empty poll %s/%s", count, cfg["empty_polls"])
+            else:
+                log.info("no runnable work; empty poll %s/%s", count, cfg["empty_polls"])
+        return cfg["poll_seconds"]
+    _remember(persist, settings, empty_polls=0, sleep_armed=False, last_error=errors[0] if errors else None)
+    try:
+        result = process_batch(
+            settings,
+            task,
+            items,
+            root=root,
+            transport=transport,
+            summarize_fn=summarize_fn,
+            ensure=ensure,
+        )
+    except jobs.Busy:
+        return 2
+    except jobs.Stopped:
+        _remember(persist, settings, stopped=True, sleep_armed=False, step=None)
+        return 5
+    except SummaryError as exc:
+        from brief.standing import add_result
+
+        message = str(exc)[:400]
+        add_result(ok=False, title="Summary model", task="summarize", detail=message)
+        cooldown = load_cooldown(root)
+        for _endpoint, article, _source in items:
+            hold(cooldown, article.get("id"), now)
+        save_cooldown(root, cooldown)
+        _remember(persist, settings, last_error=message, step=None)
+        return cfg["poll_seconds"]
+    if result.get("retry_after"):
+        _remember(persist, settings, last_error="endpoint asked to slow down")
+        return result["retry_after"]
+    return 5
+
+
+def _release_article(root, article_id):
+    """An interrupted article stays eligible. A cooldown must not hide it."""
+    if not article_id:
+        return
+    key = str(article_id)
+    remember_interrupted(root, key)
+    cooldown = load_cooldown(root)
+    cooldown.pop(key, None)
+    save_cooldown(root, cooldown)
+
+
+def process_batch(settings, task, items, *, root, transport, summarize_fn, ensure):
+    from brief.jobs import Stopped
+
+    model = "main" if task == "summarize" else None
+    cooldown = load_cooldown(root)
+    now = time.time()
+    try:
+        with jobs.session(task, settings, model=model, timeout=0, ensure_fn=ensure):
+            for endpoint, article, source in items:
+                if jobs.yield_requested():
+                    break
+                try:
+                    result = _handle_one(
+                        settings, endpoint, article, source, root, transport, summarize_fn, ensure
+                    )
+                except Stopped:
+                    key = str(article.get("id") or "")
+                    cooldown.pop(key, None)
+                    if key:
+                        remember_interrupted(root, key)
+                    detail = (
+                        "A document took the GPU before the summary was saved. It will run again."
+                        if jobs.interrupted()
+                        else "Stopped before the summary was saved. It will run again."
+                    )
+                    _record(article, source, False, detail, root=root)
+                    return {"status": 200, "retry_after": None, "error": None, "stopped": True}
+                except ValueError as exc:
+                    message = str(exc)
+                    log.info("skip %s: %s", article.get("id"), message)
+                    _record(article, source, False, message, root=root)
+                    strike(
+                        cooldown,
+                        article.get("id"),
+                        now,
+                        summary=message.startswith("summary failed the checker"),
+                    )
+                    continue
+                if result.get("_terminal"):
+                    state = result["_terminal"]
+                    detail = _source_problem(result.get("article") or article)
+                    _record(article, source, False, detail, retry=state == "failed", root=root)
+                    hold(cooldown, article.get("id"), now, seconds=6 * 3600)
+                    continue
+                if int(result.get("status") or 0) == 202:
+                    hold(cooldown, article.get("id"), now, seconds=int(result.get("retry_after") or 30))
+                    continue
+                if result.get("retry_after"):
+                    return result
+                status = int(result.get("status") or 0)
+                if status and not 200 <= status < 300 and status != 409:
+                    message = result.get("error") or f"HTTP {status}"
+                    log.info("write failed for %s: %s", article.get("id"), message)
+                    _record(article, source, False, message, root=root)
+                    strike(cooldown, article.get("id"), now)
+            return {"status": 200, "retry_after": None, "error": None}
+    except Stopped:
+        return {"status": 200, "retry_after": None, "error": None, "stopped": True}
+    finally:
+        for article_id in load_interrupted(root):
+            cooldown.pop(str(article_id), None)
+        save_cooldown(root, cooldown)
+
+
+def _resume_stamp(root):
+    path = _root(root) / "resumed-at"
+    if not path.exists():
+        return None
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return None
+
+
+def on_resume(settings, root=None, persist=None):
+    root = _root(root)
+    persist = persist or activity.view
+    _cooldown_path(root).unlink(missing_ok=True)
+    _remember(persist, settings, empty_polls=0, sleep_armed=False, last_error=None)
+
+
+def _retry_stamp(root):
+    path = _root(root) / "retry-at"
+    if not path.exists():
+        return None
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return None
+
+
+def _stopped_path(root):
+    return _root(root) / "stopped"
+
+
+def queue_stopped(root=None):
+    return _stopped_path(root).exists()
+
+
+def _interrupted_path(root):
+    return _root(root) / "interrupted.json"
+
+
+def load_interrupted(root=None):
+    path = _interrupted_path(root)
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(data, list):
+        return []
+    return [str(item) for item in data if item]
+
+
+def save_interrupted(root, ids):
+    path = _interrupted_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(ids) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def remember_interrupted(root, article_id):
+    key = str(article_id or "")
+    if not key:
+        return
+    ids = load_interrupted(root)
+    if key not in ids:
+        ids.append(key)
+    save_interrupted(root, ids)
+
+
+def _state_file(root):
+    path = _root(root) / "state.json"
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def recover_interrupted(root=None):
+    """A kill during a summary must not leave that article cooling."""
+    root = _root(root)
+    state = _state_file(root)
+    ids = load_interrupted(root)
+    if state.get("state") in {"working", "preparing"} and state.get("article_id"):
+        ids.append(str(state["article_id"]))
+    if state.get("forcing"):
+        ids.append(str(state["forcing"]))
+    cooldown = load_cooldown(root)
+    for article_id in ids:
+        cooldown.pop(str(article_id), None)
+    save_cooldown(root, cooldown)
+    save_interrupted(root, [])
+    (root / "busy").unlink(missing_ok=True)
+    return ids
+
+
+def set_queue_stopped(stopped, root=None, stop_models=None):
+    """Stop the queue now, unload the model, and keep the current article eligible."""
+    from brief import engines, jobs
+
+    root_path = _root(root)
+    root_path.mkdir(parents=True, exist_ok=True)
+    path = _stopped_path(root_path)
+    if stopped:
+        path.write_text("stopped\n", encoding="utf-8")
+        jobs.request_stop()
+        current = activity.poll_state()
+        for article_id in (current.get("article_id"), current.get("forcing")):
+            if article_id:
+                remember_interrupted(root_path, article_id)
+                cooldown = load_cooldown(root_path)
+                cooldown.pop(str(article_id), None)
+                save_cooldown(root_path, cooldown)
+        activity.set_poll(stopped=True, sleep_armed=False, empty_polls=0, step=None)
+        try:
+            (stop_models or engines.stop_all)()
+        except Exception:
+            log.exception("could not unload the model")
+        log.info("queue stopped")
+        return True
+    path.unlink(missing_ok=True)
+    jobs.clear_stop()
+    recover_interrupted(root_path)
+    activity.set_poll(stopped=False, empty_polls=0, sleep_armed=False, last_error=None)
+    log.info("queue resumed")
+    return False
+
+
+def _pause_path(root):
+    return _root(root) / "paused"
+
+
+def queue_paused(root=None):
+    return _pause_path(root).exists()
+
+
+def set_queue_paused(paused, root=None):
+    """Hold the queue. A job already running is left to finish."""
+    path = _pause_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if paused:
+        path.write_text("paused\n", encoding="utf-8")
+    else:
+        path.unlink(missing_ok=True)
+    activity.set_poll(paused=bool(paused), sleep_armed=False)
+    log.info("queue %s", "paused" if paused else "resumed")
+    return bool(paused)
+
+
+def _force_path(root):
+    return _root(root) / "force.json"
+
+
+def load_force(root=None):
+    path = _force_path(root)
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(data, list):
+        return []
+    return [str(item) for item in data if item]
+
+
+def save_force(root, ids):
+    path = _force_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(ids) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def take_force(root):
+    ids = load_force(root)
+    if not ids:
+        return None
+    chosen = ids.pop(0)
+    save_force(root, ids)
+    return chosen
+
+
+def _force_stamp(root):
+    path = _root(root) / "force-at"
+    if not path.exists():
+        return None
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return None
+
+
+def ask_force(article_id, root=None):
+    """Run this article once, ahead of the queue, even if it is cooling or too old."""
+    key = _safe(article_id, "article id")
+    root_path = _root(root)
+    ids = load_force(root_path)
+    if key not in ids:
+        ids.append(key)
+    save_force(root_path, ids)
+    cooldown = load_cooldown(root_path)
+    cooldown.pop(key, None)
+    save_cooldown(root_path, cooldown)
+    root_path.mkdir(parents=True, exist_ok=True)
+    (root_path / "force-at").write_text(str(time.time()), encoding="utf-8")
+    _publish_force(root_path)
+    log.info("force retry queued for %s", key)
+    return key
+
+
+def ask_retry(root=None):
+    """Ask the running poll loop to clear the cooldown and check the queue now."""
+    root_path = _root(root)
+    root_path.mkdir(parents=True, exist_ok=True)
+    path = root_path / "retry-at"
+    path.write_text(str(time.time()), encoding="utf-8")
+    return path
+
+
+def prepare_retry(settings, root=None, persist=None, reset=None):
+    """Drop skipped articles and allow systemd to start the model units again."""
+    root = _root(root)
+    persist = persist or activity.view
+    reset = reset or engines.reset_failed
+    reset()
+    _cooldown_path(root).unlink(missing_ok=True)
+    _remember(persist, settings, empty_polls=0, sleep_armed=False, last_error=None)
+    log.info("retry: cooldown cleared, model units allowed to start")
+
+
+def _publish_force(root, forcing=_KEEP):
+    fields = {"forced": load_force(root)}
+    if forcing is not _KEEP:
+        fields["forcing"] = forcing
+    activity.set_poll(**fields)
+
+
+def _forced_pass(settings, article_id, *, root, persist, transport, summarize_fn, ensure):
+    """One explicit retry. The age window and the cooldown do not apply."""
+    _publish_force(root, article_id)
+    try:
+        return _forced_work(
+            settings,
+            article_id,
+            root=root,
+            persist=persist,
+            transport=transport,
+            summarize_fn=summarize_fn,
+            ensure=ensure,
+        )
+    finally:
+        _publish_force(root, None)
+
+
+def _forced_work(settings, article_id, *, root, persist, transport, summarize_fn, ensure):
+    try:
+        cfg = load_config(root)
+    except EndpointError as exc:
+        _record({"id": article_id, "title": article_id}, "force", False, str(exc))
+        return 5
+    if not cfg["endpoints"]:
+        _record({"id": article_id, "title": article_id}, "force", False, "No endpoint is configured")
+        return 5
+    endpoint = cfg["endpoints"][0]
+    detail = transport("GET", _article_url(endpoint, article_id), endpoint["token"], None)
+    if detail.get("retry_after"):
+        ids = load_force(root)
+        ids.insert(0, article_id)
+        save_force(root, ids)
+        return detail["retry_after"]
+    if int(detail.get("status") or 0) != 200:
+        _record(
+            {"id": article_id, "title": article_id},
+            "force",
+            False,
+            detail.get("error") or "Could not read the article",
+        )
+        return 5
+    fresh = _data(detail)
+    if not isinstance(fresh, dict):
+        _record({"id": article_id, "title": article_id}, "force", False, "Could not read the article")
+        return 5
+    processing = str(fresh.get("processing") or "")
+    if processing == "ready":
+        _record(fresh, "force", True, fresh.get("summary") or "This article is already complete.")
+        return 5
+    if processing == "new":
+        status = fresh.get("source_text_status") if "source_text_status" in fresh else None
+        fresh = dict(fresh)
+        if status == "ok":
+            task, source = "summarize", "ready"
+        elif status == "pending":
+            return 5
+        elif status in {"blocked", "skipped"}:
+            _record(fresh, "force", False, _source_problem(fresh), retry=False)
+            return 5
+        elif status == "failed":
+            fresh["_fetch"] = "again"
+            task, source = "summarize", "fetch"
+        elif "source_text_status" in fresh:
+            fresh["_fetch"] = "now"
+            task, source = "summarize", "fetch"
+        else:
+            task, source = "summarize", "new"
+    elif processing == "parsed":
+        task, source = "summarize", "parsed"
+    elif processing == "summarized":
+        _record(fresh, "force", True, fresh.get("summary") or "This article already has a summary.")
+        return 5
+    else:
+        _record(fresh, "force", False, f"This article is {processing or 'not waiting for work'}.")
+        return 5
+    _remember(persist, settings, empty_polls=0, sleep_armed=False, paused=queue_paused(root))
+    try:
+        result = process_batch(
+            settings,
+            task,
+            [(endpoint, fresh, source)],
+            root=root,
+            transport=transport,
+            summarize_fn=summarize_fn,
+            ensure=ensure,
+        )
+    except jobs.Busy:
+        ids = load_force(root)
+        ids.insert(0, article_id)
+        save_force(root, ids)
+        return 2
+    if result.get("retry_after"):
+        return result["retry_after"]
+    return 5
+
+
+def poll_loop(settings, stop):
+    """Poll while this process is up. Load a model only after a job asks for one."""
+    root = config.CONFIG_DIR
+    log.info("stopping model servers before polling")
+    try:
+        engines.stop_all()
+    except Exception:
+        log.exception("could not stop model servers")
+    if queue_stopped(root):
+        jobs.request_stop()
+    else:
+        jobs.clear_stop()
+        try:
+            recover_interrupted(root)
+        except Exception:
+            log.exception("could not recover an interrupted article")
+    activity.set_poll(
+        sleep_armed=False,
+        empty_polls=0,
+        last_error=None,
+        outbox=0,
+        paused=queue_paused(root),
+        stopped=queue_stopped(root),
+        forced=load_force(root),
+        forcing=None,
+    )
+    try:
+        activity.view(settings)
+    except Exception:
+        log.exception("could not publish the idle state")
+    seen = _resume_stamp(root)
+    retry_seen = _retry_stamp(root)
+    force_seen = _force_stamp(root)
+    next_poll = 0
+    last_persist = 0
+    while not stop.is_set():
+        stamp = _resume_stamp(root)
+        if stamp != seen:
+            seen = stamp
+            log.info("resumed; checking endpoints")
+            try:
+                on_resume(settings, root)
+            except Exception:
+                log.exception("resume reset failed")
+            next_poll = 0
+        retry_stamp = _retry_stamp(root)
+        if retry_stamp != retry_seen:
+            retry_seen = retry_stamp
+            log.info("retry requested")
+            try:
+                prepare_retry(settings, root)
+            except Exception:
+                log.exception("retry failed")
+            next_poll = 0
+        force_stamp = _force_stamp(root)
+        if force_stamp != force_seen:
+            force_seen = force_stamp
+            log.info("force retry requested")
+            next_poll = 0
+        now = time.time()
+        if now >= next_poll:
+            try:
+                phase = activity.view(settings)
+                last_persist = now
+                if phase.get("state") != "idle":
+                    next_poll = now + 2
+                else:
+                    delay = poll_once(settings, phase)
+                    next_poll = time.time() + delay
+            except Exception:
+                log.exception("poll failed")
+                next_poll = time.time() + 60
+        elif now - last_persist > 15:
+            try:
+                activity.view(settings)
+                last_persist = now
+            except Exception:
+                log.exception("could not publish the idle state")
+        stop.wait(2)

@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.Python
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Secrets and machine-local config. The API token, partner key,
+# login hash, and certificate stay in ~/.config/brief/ or secret/.
+secret/
+**/secret/
+.env
+.env.*
+*.env
+config.env
+login.json
+endpoints.json
+remote-bundle/
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+id_rsa
+id_ed25519
+
+# Runtime leftovers
+*.log
+output/
+.work/
+
+# Editor and OS
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
