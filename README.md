@@ -4,6 +4,8 @@ Summaries run on this computer. While it is awake it asks Herald Fox for article
 
 The graphics card is an RTX 4070 SUPER with 12 GB. vLLM sees 11.59 GiB of that. Summaries use `Qwen/Qwen3.5-9B` on port 8002. Page images use `zai-org/GLM-OCR` on port 8001, for English, Spanish, and Chinese. Only one vLLM process may run at a time. The app must stop the idle server, start the one the request needs, do that work, and stop it before the other starts.
 
+The accompanying client is [pilo.local.ai.client](https://github.com/PiloTracer/pilo.local.ai.client) (pizote.extract). It is a Docker app that drops documents, calls `POST /v1/documents` on this computer, and writes the extracted text into a mapped folder. It reaches this API on the LAN or at `https://server.aiepic.app`. The token it uses comes from `python3 -m brief export-client` on this machine.
+
 ## One server at a time
 
 Verified on this machine on 29 Nov 2026. CUDA reports 11.59 GiB. The desktop holds about 0.2 GiB.
