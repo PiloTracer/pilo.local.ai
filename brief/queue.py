@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from brief import activity, config, engines, jobs
-from brief.article import document_from_request
+from brief.article import clip_for_partner, document_from_request
 from brief.summarize import SummaryError
 
 
@@ -515,8 +515,9 @@ def _document_from_detail(detail, language):
 def _summary_body(article, language, summary, content=None):
     """The partner write is the summary only. Source text stays on this computer."""
     del content
-    if not summary or len(summary) > MAX_SUMMARY:
-        raise ValueError("The summary is empty or too long for the partner API")
+    summary = clip_for_partner(summary, MAX_SUMMARY)
+    if not summary:
+        raise ValueError("The summary is empty")
     return {
         "summary": summary,
         "summary_language": language,

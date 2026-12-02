@@ -1,6 +1,6 @@
 # Context
 
-Last checked: 1 Dec 2026, 13:46 (UTC-6), on this computer.
+Last checked: 2 Dec 2026, 17:18 (UTC-6), on this computer.
 
 Read this file at the start of a session. After you change services, models, ports, units, or the public path, update **Live snapshot** and **Next work** before you finish. Keep secrets out of this file. The token, key, and certificate stay in `~/.config/brief/`.
 
@@ -14,7 +14,7 @@ The owner is LogicBison. The project lives at `/media/admin/Data/Projects/local-
 
 - The card is an RTX 4070 SUPER with 12 GB (12282 MiB). CUDA reports 11.59 GiB. Treat any “16 GB” note as wrong.
 - One model server at a time. GLM-OCR and Qwen together do not fit. Starting Qwen while GLM is loaded fails. FP8 Qwen stays on the GPU and dies allocating the next few dozen MiB. The working Qwen command keeps 8 GiB of the BF16 weights in RAM.
-- Summaries are for Pilo News: English and Spanish, 2–3 sentences, 80–1600 characters, facts from the source only. The first sentence may be up to 100 words. A draft with 4 or more sentences keeps the first 3. A digit is required only when the title or the first 500 characters contain one. These three limits are looser than `validate_summary` in Pilo News (25 words, 520 characters, any digit in the source). Herald Fox stores a summary up to 4,000 characters and does not run that checker. The local checker is `check_summary` in `brief/article.py`. Before it, a decimal is rewritten (`4 point 2` in English, `4,2` in Spanish) and an abbreviation period is removed (`U.S.` becomes `US`, `EE.UU.` becomes `Estados Unidos`). A passing draft then gets a voice pass, which is kept only if it still passes the checker.
+- Summaries are for Pilo News: English and Spanish, continuous prose, at least 80 characters, facts from the source only. Sentence count does not reject a draft. The model is told to aim for the mean length of the published summaries measured on 2 Dec 2026: 391 characters in English, 437 in Spanish, 409 overall across 1,296 summaries. A longer summary is kept. The first sentence may be up to 100 words. A digit is required only when the title or the first 500 characters contain one. Herald Fox stores a summary up to 4,000 characters and does not run this checker. Past that store limit, whole sentences are kept and the tail is left off so the save still happens. The local checker is `check_summary` in `brief/article.py`. Before it, a decimal is rewritten (`4 point 2` in English, `4,2` in Spanish) and an abbreviation period is removed (`U.S.` becomes `US`, `EE.UU.` becomes `Estados Unidos`). A passing draft then gets a voice pass. The rewrite replaces the draft only when it still passes the checker and keeps at least four fifths of the draft.
 - Only articles published within `ARTICLE_MAX_AGE_DAYS` (3) are summarized or given text. An article with no date is still eligible. A failed summary inside the window is tried again after 2 minutes. **Retry this** on a failed row runs that article once even if it is cooling or older than 3 days.
 - The queue summarizes fresh `source_text` (`ok`, origin `feed` or `page`) or stored content. A missing page is one `POST .../source-text?defer=true`. `202` waits until `Retry-After` or `source_text_next_attempt_at`. Expired text is asked again only when the last error is not a refusal. The PATCH sends `summary`, `summary_language`, and `expected_revision` only. A summary already stored is left in place. This computer does not download the publisher page.
 - The public page is the API. The page on port 8788 is localhost only. It has its own username and password in `~/.config/brief/login.json` (hash only). The browser may save that login, and it can be changed from the page. The API token is a different password and stays out of browser JavaScript.
@@ -78,15 +78,15 @@ Earlier models, removed from the working path: `gemma4:12b`, `seriouswebby/paddl
 
 ## Live snapshot
 
-Checked 1 Dec 2026, 17:52 (UTC-6), with `systemctl --user`, `nvidia-smi`, and `GET /healthz`. The API was restarted so an ODT picture is inserted where it sits in the file. That restart unloaded GLM-OCR. Qwen is loading again for the queue.
+Checked 2 Dec 2026, 17:18 (UTC-6), with `systemctl --user`, `ss`, `nvidia-smi`, and `GET /healthz`. `brief-api` was restarted at 17:16:58 so it loaded the summary changes. That restart interrupted the summary then in progress. The article stays eligible. Qwen is up again and a summary is running.
 
 | Unit | Enabled | State |
 | --- | --- | --- |
 | `ollama.service` | disabled | **inactive**, port 11434 closed |
-| `brief-api.service` | enabled | **active**, `127.0.0.1:8788` and `0.0.0.0:31281` |
+| `brief-api.service` | enabled | **active**, started 17:16:58, `127.0.0.1:8788` and `0.0.0.0:31281` |
 | `brief-idle.service` | enabled | **active** |
 | `vllm-ocr.service` | disabled | **inactive**, port 8001 closed |
-| `vllm-main.service` | disabled | **active**, loading. GPU 613 MiB used, 11253 MiB free. |
+| `vllm-main.service` | disabled | **active**, port 8002. GPU 10969 MiB used, 897 MiB free. |
 
 `~/.config/brief/config.env` (token omitted):
 
@@ -102,9 +102,9 @@ ARTICLE_MAX_AGE_DAYS=3
 
 `~/.config/brief/endpoints.json` is mode `0600` and has one endpoint, name `herald`, base `https://heraldfox.com`. The key is in that file. Do not copy it here.
 
-`GET /healthz` returned `{"ok": true, "state": "preparing", "sleep_ok": false}`. The queue is not paused and not stopped. Qwen is loading for the next summary. Default route is still Ethernet Cableado `192.168.100.5/24`. This computer is not reachable from the internet. The Cloudflare tunnel is a separate path.
+`GET /healthz` returned `{"ok": true, "state": "working", "sleep_ok": false}`. The process started after `brief/article.py` was saved, so the loaded guide is 391 English characters and 437 Spanish characters. Default route is Ethernet `enp4s0` via `192.168.100.1`. This computer is not reachable from the internet. The Cloudflare tunnel is a separate path.
 
-Herald Fox list counts read at 15:38: `new` 2583, `parsed` 0, `summarized` 1098. No id was repeated inside a list, and no id was in more than one list. `force.json` was empty at 16:33. Saved summaries are on Herald Fox with `summary_source` `partner`. A saved story is not on the channel front page unless it is among the highest-scored items. Its page is `https://{channel}.heraldfox.com/{es/}article/{id}`.
+Herald Fox counts read at 17:18: `new` 2812, `parsed` 0, `summarized` 1116, `ready` 180, `total` 4108. The length guide was measured at 17:15 from the 1,296 summaries in `summarized` and `ready`: mean 409 characters, English 391 (804), Spanish 437 (492). A saved story is not on the channel front page unless it is among the highest-scored items. Its page is `https://{channel}.heraldfox.com/{es/}article/{id}`.
 
 The local page shows the step, the model line, pause, stop, retry, and one row per article. **Stop** unloads the model immediately. **Pause** lets the current article finish. Each row has the channel, language, publisher, date, and the Herald Fox URL. A failed row has **Retry this**, which stays **Queued** until that retry finishes. The paste box was removed. `POST /v1/retry` and `python3 -m brief retry` still clear the cooldown. The page asks for a login. Pause, retry, and force on the page require that session. `GET /healthz` and `GET /v1/state` on this computer stay open.
 
@@ -178,28 +178,23 @@ AI_MODEL=qwen3.5-9b
 ## Next work
 
 1. Refused source text stays refused until **Retry this**. Do not download the publisher page from this computer. Login walls, `allow_http`, and week-long rate limits are final on Herald Fox until a person asks again.
-2. The local checker is looser than Pilo’s `validate_summary` on opener length (100 words), summary length (1600 characters), and where a digit is required (title and first 500 characters). The 2–3 sentence rule still matches. Restore the three Pilo limits only if LogicBison says those summaries must pass `validate_summary`.
+2. The local checker does not count sentences and does not reject a summary for being long. It still requires a finished sentence, a spoken shape, and facts from the source. Herald Fox stores up to 4,000 characters. Do not restore Pilo’s `validate_summary` limits unless LogicBison says those summaries must pass that checker.
 3. `POST /v1/documents` reads documents and images. Callers use `https://192.168.100.5:31281` or `https://server.aiepic.app`, both with the bearer token. See `docs/guides/integration.md`. The 1 Dec Triton 500 is cleared: the missing `triton_poi_fused_4.cubin` was recompiled under `~/.cache/brief/triton/WI5UBNWX…`, and a one-page PDF returned HTTP 200 (`model` `glm-ocr`). pizote.extract can retry `1589b043-87df-4e92-8665-d1a53f8e3f21.pdf` and `e4f2e713-8358-4a06-af40-c6637627beef.pdf`. A known good sample that reads `FERRY 1200` is still unrun. The page used for the retest had no real text, and GLM-OCR invented a description.
 4. The sleep hook on disk is `ethtool wol g`. BIOS Wake-on-LAN on and ErP off are still unconfirmed.
 5. Callers on the LAN use `https://192.168.100.5:31281`. Callers on the internet use `https://server.aiepic.app`. Both need the bearer token. Do not edit Pilo News. Do not copy the Herald Fox key or the API token into this file.
 
 ## This session
 
-30 Nov 2026, checked 20:31 (UTC-6). Qwen is up and a summary is running. The API process was restarted so this code is live. Nothing was committed or pushed.
+2 Dec 2026, checked 17:18 (UTC-6). `brief-api` is active, started 17:16:58. Qwen is on port 8002 and a summary is running. `python3 -m brief self-test` passed. Pilo News was not edited. These changes are committed on `main` and pushed to origin.
 
-- Production `GET /v1/partner/articles` includes `source_text_status`. The queue summarizes `ok` text with a GET and does not download the publisher. A missing page is one POST, and the server tries one download. `202` is not shown as a failure. `blocked` and `skipped` are final. Only `failed` can be asked again, from **Retry this**.
-- English and Spanish summaries stay 2–3 sentences. The checker now rejects an em dash, an en dash, a stock word, an "It's not X. It's Y." pair, a number that is not in the article, and two sentences under eight words in a row. The model is told not to add a party, an election, or a cause the article does not state.
-- **Stop** on the local page aborts the summary, unloads the model, and leaves that article eligible. `python3 -m brief self-test` passed.
-
-- The queue gets article text from Herald Fox. It does not download the publisher URL.
-- `ARTICLE_MAX_AGE_DAYS=3`. Older articles are not summarized and are not given text. A date-less article is still eligible.
-- The local page is the queue only. Pause and Resume hold new work. Each row shows channel, language, publisher, date, and the Herald Fox URL. **Retry this** runs that article once and stays **Queued** until the retry finishes. One row per article id.
-- Checker changes, relative to Pilo: first sentence 100 words, summary 80–1600 characters, digit required only from the title or the opening. Decimals and abbreviation periods are still rewritten. A voice pass still runs after a passing draft.
-- `python3 -m brief self-test` passed. Pilo News was not edited. Nothing was committed or pushed.
+- The checker no longer rejects a draft for sentence count, or for running past a character aim. A draft must still be finished prose: at least 80 characters, one completed sentence, a spoken shape, and facts from the source.
+- The prompt aims for the mean length of the 1,296 published summaries: 391 characters in English, 437 in Spanish. A longer draft is kept. Past Herald Fox's 4,000-character store limit, whole sentences are kept and the tail is left off.
+- A voice rewrite replaces the draft only when it still passes the checker and keeps at least four fifths of the draft.
+- The restart at 17:16 interrupted the summary then in progress. That article stays eligible.
 
 ## Repo status
 
-This directory is a git repository. The public remote is `https://github.com/PiloTracer/pilo.local.ai.git`. `secret/` is gitignored. The API token and the Herald Fox key are not in this file.
+This directory is a git repository. The public remote is `https://github.com/PiloTracer/pilo.local.ai.git`. Branch `main` tracks `origin/main`. `secret/` is gitignored. The API token and the Herald Fox key are not in this file.
 
 Files in the tree, excluding `brief/__pycache__/`:
 

@@ -508,18 +508,50 @@ def cmd_self_test(_args):
         + "."
     )
     assert 520 < len(roomy) <= 1600, len(roomy)
+    from brief.article import SUMMARY_AIM
+
+    assert len(roomy) > SUMMARY_AIM["en"]
     ok, reason = check_summary(prepare_summary(roomy, "en"), "A round table on new campuses", excerpt="The grid is tight.")
     assert ok, (reason, len(roomy))
-    long_summary = (
-        "Operators published a plan for a round table on data center power. "
-        + ("The discussion covers grid access and local objections. " * 30)
+    one_sentence = (
+        "Regulators published new compliance guidance for banks this week "
+        "and cut the reporting deadline to five days."
     )
-    fitted_length = prepare_summary(long_summary, "en")
-    assert 80 <= len(fitted_length) <= 1600, len(fitted_length)
-    ok, reason = check_summary(fitted_length, "The Great Data Center Divide", excerpt="Power is scarce.")
-    assert ok, (reason, fitted_length[:180], len(fitted_length))
+    ok, reason = check_summary(one_sentence, "Banks face new compliance guidance")
+    assert ok, (reason, one_sentence)
+    four = (
+        "Regulators published new compliance guidance for banks this week. "
+        "Banks must file the reports sooner than before. "
+        "The deadline is now five days. "
+        "Documentation must be updated before the next filing."
+    )
+    ok, reason = check_summary(four, "Banks face new compliance guidance")
+    assert ok, (reason, four)
+    long_summary = (
+        "Operators published a plan for a round table on data center power across three regions. "
+        "Residents asked for a written grid study before any construction permit is issued. "
+    ) * 12
+    kept_long = prepare_summary(long_summary, "en")
+    assert len(kept_long) > 1600, len(kept_long)
+    assert len(kept_long) == len(long_summary.strip())
+    ok, reason = check_summary(kept_long, "The Great Data Center Divide", excerpt="Power is scarce.")
+    assert ok, (reason, kept_long[:180], len(kept_long))
+    fragment = (
+        "Regulators published new compliance guidance for banks this week "
+        "and cut reporting deadlines without finishing the thought"
+    )
+    ok, reason = check_summary(fragment, "Banks face new compliance guidance")
+    assert reason == "structure", reason
+    from brief.article import _voice_keeps_draft, clip_for_partner
+
+    assert _voice_keeps_draft(four, four)
+    assert not _voice_keeps_draft(four, one_sentence)
+    packed = ("Regulators published the new filing rule for every bank this week. " * 80).strip()
+    clipped = clip_for_partner(packed, 4000)
+    assert len(clipped) <= 4000 and clipped.endswith(".")
     assert "digit" in retry_instruction("missing-number", "en").lower()
-    assert "2 or 3" in retry_instruction("sentences", "en", "One sentence only.")
+    assert "2 or 3" not in retry_instruction("sentences", "en", "One sentence only.")
+    assert "period" in retry_instruction("structure", "en", fragment).lower()
     dashed = (
         "Regulators published new compliance guidance for banks this week. "
         "The rule cuts reporting deadlines to five days — and requires updated documentation."
