@@ -431,6 +431,63 @@ def cmd_self_test(_args):
     copied = good.replace("Regulators published new compliance guidance for banks this week.", "Banks face new compliance guidance.")
     ok, reason = check_summary(copied, "Banks face new compliance guidance")
     assert reason == "copied-title"
+    from brief.article import finish_summary, retry_instruction
+
+    kept = finish_summary(
+        copied,
+        "Banks face new compliance guidance",
+        "The rule cuts reporting deadlines to five days.",
+        "en",
+    )
+    assert "banks face new compliance guidance" not in kept.casefold(), kept
+    headline = "El PP reabre su debate interno sobre la financiación de la sanidad ligada a la despoblación"
+    roundup = (
+        headline
+        + ", y el Real Decreto 1072/2026 plantea la preparación frente a amenazas graves para la salud. "
+        "Madrid y La Rioja ya definieron sus prioridades sanitarias para el Ejecutivo central."
+    )
+    kept = finish_summary(
+        roundup,
+        headline,
+        "El Real Decreto 1072/2026 plantea la preparación. Madrid y La Rioja definieron prioridades.",
+        "es",
+    )
+    assert headline.casefold() not in kept.casefold(), kept
+    ok, reason = check_summary(
+        kept,
+        headline,
+        excerpt="El Real Decreto 1072/2026 plantea la preparación. Madrid y La Rioja definieron prioridades.",
+    )
+    assert ok, (reason, kept)
+    hiv_title = "Casi la mitad de los nuevos diagnósticos de VIH en España llegan tarde pese al descenso de casos"
+    hiv = (
+        "El titular habla de que "
+        + hiv_title
+        + ", pero el texto no aporta datos concretos sobre ese diagnóstico. "
+        "Lo que sí aparece es una mezcla de noticias sobre listas de espera de 900000 pacientes y reformas autonómicas."
+    )
+    kept = finish_summary(hiv, hiv_title, "listas de espera de 900000 pacientes y reformas autonómicas.", "es")
+    assert hiv_title.casefold() not in kept.casefold(), kept
+    assert "titular habla" not in kept.casefold(), kept
+    sourced = (
+        "Ingenieros reunidos en Córdoba dijeron que el campo necesita una transformación digital "
+        "y un profesional que lea los datos de los cultivos."
+    )
+    ok, reason = check_summary(
+        sourced,
+        "Del dato a la solución",
+        excerpt="una adecuada transformación digital y la interpretación de un profesional.",
+    )
+    assert ok, (reason, sourced)
+    stock_phrase = (
+        "Regulators published the new filing guidance for banks this week. "
+        "It is worth noting that the deadline moved to five days."
+    )
+    ok, reason = check_summary(stock_phrase, "Banks face a filing change", excerpt="The deadline moved to five days.")
+    assert reason.startswith("banned-phrase"), reason
+    assert "worth noting" in reason
+    assert "worth noting" in retry_instruction(reason, "en").lower()
+    assert hiv_title in retry_instruction("copied-title", "es", title=hiv_title)
     page = (
         '<html lang="en"><head><title>Ignored</title>'
         '<meta property="og:title" content="Harbor ferry adds a sailing">'
@@ -589,7 +646,73 @@ def cmd_self_test(_args):
         "The rule will leverage the reports the banks already file each quarter."
     )
     ok, reason = check_summary(stock, "Banks face new compliance guidance")
-    assert reason == "banned-word", reason
+    assert reason.startswith("banned-word"), reason
+    assert "leverage" in reason
+    assert "leverage" in retry_instruction(reason, "en").lower()
+    company = (
+        "EngineStands.com and Chapman Freeborn delivered a CFM56-3C engine from Lithuania to Johannesburg. "
+        "The complete engine moved by road through Belgium and then by air to South Africa."
+    )
+    company_title = "EngineStands.com y Chapman Freeborn entregan un motor CFM56-3C"
+    company_source = "EngineStands.com y Chapman Freeborn han coordinado la entrega de un motor CFM56-3C."
+    ok, reason = check_summary(company, company_title, excerpt=company_source)
+    assert ok, (reason, company)
+    invented = company.replace("EngineStands.com", "secret-deals.com")
+    ok, reason = check_summary(invented, company_title, excerpt=company_source)
+    assert reason.startswith("url"), reason
+    linked = company.replace("EngineStands.com", "https://enginestands.com")
+    ok, reason = check_summary(linked, company_title, excerpt=company_source)
+    assert reason == "url", reason
+    breach = (
+        "House and Senate lawmakers asked IDScan.net how it stores driver license scans "
+        "after a breach exposed 153 million records. "
+        "The same letter also went to Clear Secure, Intellicheck, and Persona Identities."
+    )
+    ok, reason = check_summary(
+        breach,
+        "Lawmakers Probe Data Security at ID Verification Firms",
+        excerpt="the recent data breach at IDScan.net that exposed 153 million drivers licenses.",
+    )
+    assert ok, (reason, breach)
+    from brief.article import finish_summary
+
+    fixed = finish_summary(choppy, "Banks moved rates", "", "en")
+    ok, reason = check_summary(fixed, "Banks moved rates")
+    assert ok, (reason, fixed)
+    dated = prepare_summary(
+        "Lawmakers wrote on Nov. 23 and asked the firms to explain a breach of 153 million license scans.",
+        "en",
+    )
+    assert "Nov." not in dated, dated
+    assert len(SENTENCE_RE.findall(dated)) == 1, dated
+    named = (
+        "House lawmakers asked IDScan.net to explain the breach of 153 million license scans. "
+        "Clear Secure got the same letter. ID.me got it too. "
+        "The firms were told to limit how long they keep the scans."
+    )
+    named_source = "breach at IDScan.net and a letter to ID.me exposed 153 million drivers licenses."
+    kept_name = finish_summary(
+        named,
+        "Lawmakers Probe Data Security at ID Verification Firms",
+        named_source,
+        "en",
+    )
+    assert "IDScan.net" in kept_name, kept_name
+    assert "ID.me" in kept_name, kept_name
+    assert "and net" not in kept_name, kept_name
+    ok, reason = check_summary(
+        kept_name,
+        "Lawmakers Probe Data Security at ID Verification Firms",
+        excerpt=named_source,
+    )
+    assert ok, (reason, kept_name)
+    spaced = finish_summary(
+        "Lawmakers asked IDScan. net about the breach of 153 million license scans and the retention policy.",
+        "Lawmakers Probe Data Security at ID Verification Firms",
+        named_source,
+        "en",
+    )
+    assert "IDScan.net" in spaced, spaced
     spanish = (
         "Sanidad publicó la nueva regla de dispensación para los hospitales de referencia esta semana. "
         "El cambio acorta el plazo de los informes y deja el fármaco en la farmacia del centro."

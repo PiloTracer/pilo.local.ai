@@ -30,18 +30,22 @@ _RULES = {
         "Keep and, but, because, which, so, and while. "
         "Vary the sentence lengths: one sentence carries the fact and its consequence, "
         "and another may be shorter. Never put two sentences under eight words in a row. "
+        "When several rates, dates, or names would each be that short, put them in one sentence. "
         "Do not write \"It's not X. It's Y.\" State the point in one sentence. "
         "Do not start with \"This article\" or \"The piece\".\n"
         "Facts. Use only facts written in the article. Every name, number, date, place, "
         "and cause must appear there. Do not add a political party, an election, a law, "
-        "a motive, or a consequence the article does not state. Do not copy the headline.\n"
+        "a motive, or a consequence the article does not state. "
+        "Do not copy the headline, and do not paste the article's opening sentences. "
+        "Do not write in the first person. The author's I, we, and our are not yours.\n"
         "Shape. Use as many sentences as the story needs, and end each one with a period. "
         "Do not stop mid-sentence. At least 80 characters. Aim for about {aim} characters. "
         "If the summary runs longer, keep it. "
         "Open with who acted and what they did. The first sentence is at most 100 words "
         "and does not start with The, A, or An plus a common noun "
         "(write \"Regulators published...\", not \"The change shortens...\"). "
-        "Plain text only. No URL, no web domain, no HTML, no markdown. "
+        "Plain text only. No http, no https, no www, no HTML, no markdown. "
+        "A company name may keep .com, .net, or .org when the article writes the name that way. "
         "No em dash and no en dash. No curly quotes. "
         "Write US, UK, and EU, never U.S. or U.K. Write a decimal as 55 point 5, never 55.5. "
         "Do not point the reader to a link, a URL, or notes. "
@@ -65,16 +69,20 @@ _RULES = {
         "Deja en su sitio y, pero, porque, que y mientras. "
         "Varía el largo de las frases: una lleva el hecho y su consecuencia, y otra puede ser más corta. "
         "No pongas dos frases de menos de ocho palabras seguidas. "
+        "Si varias cifras, fechas o nombres quedarían así de cortos, ponlos en una sola frase. "
         "No escribas \"No es X. Es Y.\" Di el punto en una frase. "
         "No empieces por \"Este artículo\" ni \"El texto\".\n"
         "Datos. Usa solo lo que está escrito en el artículo. Cada nombre, cifra, fecha, "
         "lugar y causa tiene que aparecer ahí. No añadas un partido, unas elecciones, una ley, "
-        "un motivo o una consecuencia que el artículo no diga. No copies el titular.\n"
+        "un motivo o una consecuencia que el artículo no diga. "
+        "No copies el titular ni pegues el primer párrafo. "
+        "No escribas en primera persona: nuestra profesión y considero son la voz del autor.\n"
         "Forma. Usa las frases que el relato necesite y cierra cada una con un punto. "
         "No te detengas a media frase. Al menos 80 caracteres. Apunta a unos {aim} caracteres. "
         "Si el resumen se alarga, consérvalo. "
         "Abre con quién actuó y qué hizo. La primera frase tiene como máximo 100 palabras. "
-        "Solo texto plano. Ni URL, ni dominio, ni HTML, ni markdown. "
+        "Solo texto plano. Ni http, ni https, ni www, ni HTML, ni markdown. "
+        "El nombre de una empresa puede conservar .com, .net o .org si el artículo lo escribe así. "
         "Ni raya ni semirraya. Ni comillas tipográficas. "
         "Escribe Estados Unidos, nunca EE.UU. Escribe un decimal como 55,5, nunca 55.5. "
         "No remitas al lector a un enlace, una URL o unas notas. "
@@ -158,7 +166,11 @@ _RETRY = {
     "en": {
         "empty": "The draft was empty. Write the summary.",
         "length": "The draft is too short. Say what happened.",
-        "url": "Remove every URL and every web domain.",
+        "url": (
+            "Remove every http, https, and www. "
+            "If a company name in the article includes .com, .net, or .org, keep that name. "
+            "Remove any other web domain."
+        ),
         "html": "Remove HTML and markdown. Plain text only.",
         "structure": (
             "Finish every sentence with a period. Write continuous prose, "
@@ -167,7 +179,7 @@ _RETRY = {
             "Write a decimal as 55 point 5, never 55.5."
         ),
         "banned-phrase": "Remove the stock phrase and say the fact directly.",
-        "copied-title": "Do not repeat the headline. Say what happened in your own words.",
+        "copied-title": "Do not include the headline. Say what happened in your own words.",
         "opener": "Start with who acted. Do not begin with The, A, or An plus a common noun.",
         "opener-length": "Make the first sentence 100 words or fewer.",
         "banned-verb": "Do not use signals, highlights, underscores, or matters to. Use a plain verb.",
@@ -193,7 +205,11 @@ _RETRY = {
     "es": {
         "empty": "El borrador estaba vacío. Escribe el resumen.",
         "length": "El borrador es demasiado corto. Cuenta lo que pasó.",
-        "url": "Quita todas las URL y todos los dominios.",
+        "url": (
+            "Quita http, https y www. "
+            "Si el nombre de una empresa en el artículo lleva .com, .net o .org, consérvalo. "
+            "Quita cualquier otro dominio."
+        ),
         "html": "Quita el HTML y el markdown. Solo texto plano.",
         "structure": (
             "Cierra cada frase con un punto. Escribe prosa seguida, "
@@ -202,7 +218,7 @@ _RETRY = {
             "Escribe un decimal como 55,5, nunca 55.5."
         ),
         "banned-phrase": "Quita la fórmula hecha y di el dato directamente.",
-        "copied-title": "No repitas el titular. Cuenta lo que pasó con tus palabras.",
+        "copied-title": "No incluyas el titular. Cuenta lo que pasó con tus palabras.",
         "opener": "Empieza por quién actuó.",
         "opener-length": "La primera frase debe tener 100 palabras o menos.",
         "banned-verb": "No uses señala, subraya ni resulta relevante para. Usa un verbo directo.",
@@ -232,6 +248,12 @@ DOMAIN_RE = re.compile(
 )
 HTML_RE = re.compile(r"<[^>]+>")
 SENTENCE_RE = re.compile(r"[^.!?]+[.!?]+")
+_INNER_DOT = "\u0001"
+_DOMAIN_DOT = re.compile(
+    r"\b([A-Za-z0-9][A-Za-z0-9-]*)\.(com|net|org|me|io|es|gov|edu|co|ai|info|biz)\b",
+    re.IGNORECASE,
+)
+_INITIAL_DOT = re.compile(r"\b([A-Z]{1,4})\.(?=[A-Za-z])")
 BULLET_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+", re.MULTILINE)
 OPENER_RE = re.compile(r"^(?:A|An|The)\s+[a-z]")
 OPENER_WORD_LIMIT = 100
@@ -369,7 +391,8 @@ def soften_abbreviations(text):
         return _restore_sentence_period(match.group(1))(match)
 
     text = re.sub(
-        r"\b(Mr|Mrs|Ms|Dr|Prof|Sr|Sra|Jr|Inc|Ltd|Co|vs|St|No|Fig)\.",
+        r"\b(Mr|Mrs|Ms|Dr|Prof|Sr|Sra|Jr|Inc|Ltd|Co|vs|St|No|Fig"
+        r"|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sept|Sep|Oct|Nov|Dec|Sen|Sens|Rep|Reps|Gov|Gen)\.",
         title,
         text,
     )
@@ -400,9 +423,39 @@ def _opener_cut(words):
     return OPENER_WORD_LIMIT
 
 
+def _hold_inner_dots(text):
+    """A period inside IDScan.net or ID.me is not the end of a sentence."""
+    held = _DOMAIN_DOT.sub(lambda match: match.group(1) + _INNER_DOT + match.group(2), text or "")
+    return _INITIAL_DOT.sub(lambda match: match.group(1) + _INNER_DOT, held)
+
+
+def _sentences(text):
+    protected = _hold_inner_dots(text)
+    found = [item.strip() for item in SENTENCE_RE.findall(protected) if item.strip()]
+    return [item.replace(_INNER_DOT, ".") for item in found]
+
+
+def close_source_names(text, title, excerpt):
+    """Join a company name the draft split with a space, when the article writes it whole."""
+    source = f"{title or ''} {excerpt or ''}"
+    seen = set()
+    for token in re.findall(r"\b[A-Za-z0-9][A-Za-z0-9-]*\.[A-Za-z]{2,24}\b", source):
+        folded = token.casefold()
+        if folded in seen:
+            continue
+        seen.add(folded)
+        name, tld = token.rsplit(".", 1)
+        pattern = re.compile(
+            rf"\b({re.escape(name)})\s*\.\s*({re.escape(tld)})\b",
+            re.IGNORECASE,
+        )
+        text = pattern.sub(lambda match: match.group(1) + "." + match.group(2), text or "")
+    return text
+
+
 def fit_opener(text):
     """Break a first sentence that runs past the word gate."""
-    sentences = [item.strip() for item in SENTENCE_RE.findall(text) if item.strip()]
+    sentences = _sentences(text)
     if not sentences:
         return text
     words = sentences[0].split()
@@ -434,7 +487,7 @@ def clip_for_partner(text, limit=PARTNER_SUMMARY_MAX):
     candidate = present(text)
     if len(candidate) <= limit:
         return candidate
-    sentences = [item.strip() for item in SENTENCE_RE.findall(candidate) if item.strip()]
+    sentences = _sentences(candidate)
     kept = []
     for sentence in sentences:
         trial = " ".join(kept + [sentence])
@@ -463,7 +516,75 @@ def prepare_summary(text, language):
     return fit_opener(shaped)
 
 
-def retry_instruction(reason, language, draft=""):
+_TITLE_FRAME = re.compile(
+    r"(?i)\b(?:el titular (?:habla|dice|afirma|señala) de que|según el titular|"
+    r"the headline says(?: that)?|the title says(?: that)?)\s*"
+)
+_LEADING_JOIN = re.compile(r"^(?:y|e|pero|and|but|or|ni)\s+", re.IGNORECASE)
+
+
+def _without_span(text, needle):
+    pin = (needle or "").strip()
+    if not pin or pin.casefold() not in (text or "").casefold():
+        return text
+    folded = text.casefold()
+    want = pin.casefold()
+    if len(folded) != len(text):
+        return re.sub(re.escape(pin), "", text, count=0, flags=re.IGNORECASE)
+    parts = []
+    start = 0
+    while True:
+        at = folded.find(want, start)
+        if at < 0:
+            parts.append(text[start:])
+            break
+        parts.append(text[start:at])
+        start = at + len(want)
+    return "".join(parts)
+
+
+def _tidy_sentence(sentence):
+    body = _TITLE_FRAME.sub("", sentence or "")
+    body = re.sub(r"\s+,", ",", body)
+    body = re.sub(r"\s{2,}", " ", body).strip().lstrip(" ,;:")
+    body = _LEADING_JOIN.sub("", body).strip()
+    if not body:
+        return ""
+    if body[0].islower():
+        body = body[0].upper() + body[1:]
+    if body[-1] not in ".!?":
+        body += "."
+    return body
+
+
+def drop_copied_title(text, title):
+    """Take the headline back out. The rest of the draft can still be the summary."""
+    pin = (title or "").strip()
+    if not pin or pin.casefold() not in (text or "").casefold():
+        return text
+    cleaned = _without_span(text, pin)
+    sentences = _sentences(cleaned)
+    if not sentences:
+        return _tidy_sentence(cleaned)
+    return " ".join(item for item in (_tidy_sentence(sentence) for sentence in sentences) if item)
+
+
+def finish_summary(text, title, excerpt, language):
+    """Apply the punctuation fixes, then join a short run that would fail rhythm."""
+    shaped = ensure_number(
+        prepare_summary(close_source_names(text, title, excerpt), language),
+        title,
+        excerpt,
+        language,
+    )
+    shaped = drop_copied_title(shaped, title)
+    _ok, reason = check_summary(shaped, title, excerpt)
+    if (reason or "").split(":", 1)[0] != "rhythm":
+        return shaped
+    return fit_opener(smooth_rhythm(shaped, language))
+
+
+def retry_instruction(reason, language, draft="", title=""):
     """Say the failed rule in words. The model does not know the code names."""
     code = (reason or "structure").split(":", 1)[0]
     if code == "sentences":
@@ -471,12 +592,30 @@ def retry_instruction(reason, language, draft=""):
     table = _RETRY.get(language) or _RETRY["en"]
     text = table.get(code) or table["structure"]
     if code == "opener-length":
-        sentences = [item for item in SENTENCE_RE.findall(present(draft)) if item.strip()]
+        sentences = _sentences(present(draft))
         words = len(sentences[0].split()) if sentences else 0
         if language == "es":
             text = f"La primera frase tiene {words} palabras. " + text
         else:
             text = f"The first sentence has {words} words. " + text
+    if code == "banned-word" and ":" in (reason or ""):
+        word = reason.split(":", 1)[1]
+        if language == "es":
+            text = f'Quita "{word}". ' + text
+        else:
+            text = f'Remove "{word}". ' + text
+    if code == "banned-phrase" and ":" in (reason or ""):
+        phrase = reason.split(":", 1)[1]
+        if language == "es":
+            text = f'Quita "{phrase}". ' + text
+        else:
+            text = f'Remove "{phrase}". ' + text
+    if code == "copied-title" and (title or "").strip():
+        shown = title.strip()
+        if language == "es":
+            text = f'No incluyas este titular: "{shown}". ' + text
+        else:
+            text = f'Do not include this headline: "{shown}". ' + text
     return text
 
 
@@ -500,6 +639,69 @@ def rhythm_problem(sentences):
         if earlier < 8 and later < 8:
             return "rhythm"
     return None
+
+
+def _source_domains(title, excerpt):
+    source = f"{title or ''} {excerpt or ''}"
+    return {match.group(0).casefold() for match in DOMAIN_RE.finditer(source)}
+
+
+def _url_problem(candidate, title, excerpt):
+    """A link is rejected. A company name that already appears in the article is kept."""
+    if URL_RE.search(candidate):
+        return "url"
+    known = _source_domains(title, excerpt)
+    for match in DOMAIN_RE.finditer(candidate):
+        token = match.group(0)
+        if token.casefold() not in known:
+            return "url:" + token
+    return None
+
+
+def _join_short(sentences, language):
+    """One sentence for a run of stubs. Capitals that are names stay capitals."""
+    clauses = [sentence.rstrip().rstrip(".!?").strip() for sentence in sentences]
+    clauses = [clause for clause in clauses if clause]
+    if len(clauses) < 2:
+        return sentences[0]
+    conjunction = "y" if language == "es" else "and"
+    if len(clauses) == 2:
+        body = f"{clauses[0]}, {conjunction} {clauses[1]}"
+    else:
+        body = ", ".join(clauses[:-1]) + f", {conjunction} {clauses[-1]}"
+    if body[-1] not in ".!?":
+        body += "."
+    return body
+
+
+def smooth_rhythm(text, language):
+    """Join a run of sentences under eight words so a list of facts can be kept."""
+    protected = _hold_inner_dots(text or "")
+    sentences = [item.strip() for item in SENTENCE_RE.findall(protected) if item.strip()]
+    if len(sentences) < 2:
+        return text
+    tail = SENTENCE_RE.sub("", protected).strip().replace(_INNER_DOT, ".")
+    sentences = [item.replace(_INNER_DOT, ".") for item in sentences]
+    parts = []
+    run = []
+
+    def flush():
+        if not run:
+            return
+        parts.append(run[0] if len(run) == 1 else _join_short(run, language))
+        run.clear()
+
+    for sentence in sentences:
+        if len(sentence.split()) < 8 and sentence[-1:] not in "?!":
+            run.append(sentence)
+        else:
+            flush()
+            parts.append(sentence)
+    flush()
+    joined = " ".join(parts)
+    if tail:
+        joined = f"{joined} {tail}".strip()
+    return joined
 
 
 def _figure_hint(reason, title, excerpt, language):
@@ -533,17 +735,19 @@ def check_summary(text, title, excerpt=""):
         return False, "empty"
     if len(candidate) < SUMMARY_MIN:
         return False, "length"
-    if URL_RE.search(candidate) or DOMAIN_RE.search(candidate):
-        return False, "url"
+    url_problem = _url_problem(candidate, title, excerpt)
+    if url_problem:
+        return False, url_problem
     if HTML_RE.search(candidate):
         return False, "html"
-    sentences = [item.strip() for item in SENTENCE_RE.findall(candidate) if item.strip()]
+    sentences = _sentences(candidate)
     if not sentences:
         return False, "structure"
     lowered = candidate.casefold()
-    hit = next((phrase for phrase in BANNED_PHRASES if phrase in lowered), None)
+    source = f"{title or ''} {excerpt or ''}".casefold()
+    hit = next((phrase for phrase in BANNED_PHRASES if phrase in lowered and phrase not in source), None)
     if hit:
-        return False, "banned-phrase"
+        return False, "banned-phrase:" + hit
     if title and title.casefold().strip() and title.casefold().strip() in candidate.casefold():
         return False, "copied-title"
     if OPENER_RE.match(sentences[0]):
@@ -558,8 +762,9 @@ def check_summary(text, title, excerpt=""):
         return False, "missing-number"
     if DASH_RE.search(candidate):
         return False, "dash"
-    if BANNED_WORDS_RE.search(candidate):
-        return False, "banned-word"
+    banned = BANNED_WORDS_RE.search(candidate)
+    if banned:
+        return False, "banned-word:" + banned.group(0)
     if ANTITHESIS_RE.search(candidate):
         return False, "antithesis"
     source_numbers = _number_tokens(f"{title or ''} {excerpt or ''}")
@@ -633,7 +838,7 @@ def _one_summary(settings, *, title, excerpt, language):
     last = ""
     reason = "empty"
     for attempt in range(2):
-        last = ensure_number(prepare_summary(_ask(settings, messages, 0.2), language), title, excerpt, language)
+        last = finish_summary(_ask(settings, messages, 0.2), title, excerpt, language)
         ok, reason = check_summary(last, title, excerpt)
         if ok:
             break
@@ -643,7 +848,7 @@ def _one_summary(settings, *, title, excerpt, language):
                 "role": "user",
                 "content": (
                     "Rewrite the summary. "
-                    + retry_instruction(reason, language, last)
+                    + retry_instruction(reason, language, last, title)
                     + _figure_hint(reason, title, excerpt, language)
                     + " Keep the same facts. Plain text only."
                 ),
@@ -651,13 +856,11 @@ def _one_summary(settings, *, title, excerpt, language):
         ]
         attempt = attempt
     if reason != "ok":
+        log.warning("summary rejected (%s): %s", reason, (last or "")[:400])
         return last, reason
     try:
-        voiced = ensure_number(
-            prepare_summary(
-                _voice_pass(settings, title=title, excerpt=excerpt, draft=last, language=language),
-                language,
-            ),
+        voiced = finish_summary(
+            _voice_pass(settings, title=title, excerpt=excerpt, draft=last, language=language),
             title,
             excerpt,
             language,

@@ -1,6 +1,6 @@
 # Context
 
-Last checked: 2 Dec 2026, 19:29 (UTC-6), on this computer.
+Last checked: 2 Dec 2026, 20:37 (UTC-6), on this computer.
 
 Read this file at the start of a session. After you change services, models, ports, units, or the public path, update **Live snapshot** and **Next work** before you finish. Keep secrets out of this file. The token, key, and certificate stay in `~/.config/brief/`.
 
@@ -14,7 +14,7 @@ The owner is LogicBison. The project lives at `/media/admin/Data/Projects/local-
 
 - The card is an RTX 4070 SUPER with 12 GB (12282 MiB). CUDA reports 11.59 GiB. Treat any “16 GB” note as wrong.
 - One model server at a time. Summaries use Strata (`strata-main.service`, Inkling-2-Mini SQ-10 on port 8090). OCR uses vLLM (`vllm-ocr.service`, `glm-ocr` on port 8001). Starting one stops the other, and also stops the old `vllm-main` Qwen unit. Qwen3.5-9B with 8 GiB of weights in RAM ran at about 1.2 tokens per second and is no longer the summary server.
-- Summaries are for Pilo News: English and Spanish, continuous prose, at least 80 characters, facts from the source only. Sentence count does not reject a draft. The model is told to aim for the mean length of the published summaries measured on 2 Dec 2026: 391 characters in English, 437 in Spanish, 409 overall across 1,296 summaries. A longer summary is kept. The first sentence may be up to 100 words. A digit is required only when the title or the first 500 characters contain one. Herald Fox stores a summary up to 4,000 characters and does not run this checker. Past that store limit, whole sentences are kept and the tail is left off so the save still happens. The local checker is `check_summary` in `brief/article.py`. Before it, a decimal is rewritten (`4 point 2` in English, `4,2` in Spanish) and an abbreviation period is removed (`U.S.` becomes `US`, `EE.UU.` becomes `Estados Unidos`). A passing draft then gets a voice pass. The rewrite replaces the draft only when it still passes the checker and keeps at least four fifths of the draft.
+- Summaries are for Pilo News: English and Spanish, continuous prose, at least 80 characters, facts from the source only. Sentence count does not reject a draft. The model is told to aim for the mean length of the published summaries measured on 2 Dec 2026: 391 characters in English, 437 in Spanish, 409 overall across 1,296 summaries. A longer summary is kept. The first sentence may be up to 100 words. A digit is required only when the title or the first 500 characters contain one. Herald Fox stores a summary up to 4,000 characters and does not run this checker. Past that store limit, whole sentences are kept and the tail is left off so the save still happens. The local checker is `check_summary` in `brief/article.py`. Before it, a decimal is rewritten (`4 point 2` in English, `4,2` in Spanish) and an abbreviation period is removed (`U.S.` becomes `US`, `EE.UU.` becomes `Estados Unidos`). A company name that appears in the article may keep `.com`, `.net`, or `.org`. `http`, `https`, and `www` still fail, and so does a domain the article does not contain. A period inside that name, as in `IDScan.net` or `ID.me`, is not a sentence break. Two sentences under eight words are joined into one sentence instead of rejecting the draft. A stock phrase that is already written in the article is kept. Any other stock phrase is named in the retry. A headline copied into the draft is removed, and the retry quotes that headline. A passing draft then gets a voice pass. The rewrite replaces the draft only when it still passes the checker and keeps at least four fifths of the draft.
 - Only articles published within `ARTICLE_MAX_AGE_DAYS` (3) are summarized or given text. An article with no date is still eligible. A failed summary inside the window is tried again after 2 minutes. **Retry this** on a failed row runs that article once even if it is cooling or older than 3 days.
 - The queue summarizes fresh `source_text` (`ok`, origin `feed` or `page`) or stored content. A missing page is one `POST .../source-text?defer=true`. `202` waits until `Retry-After` or `source_text_next_attempt_at`. Expired text is asked again only when the last error is not a refusal. The PATCH sends `summary`, `summary_language`, and `expected_revision` only. A summary already stored is left in place. This computer does not download the publisher page.
 - The public page is the API. The page on port 8788 is localhost only. It has its own username and password in `~/.config/brief/login.json` (hash only). The browser may save that login, and it can be changed from the page. The API token is a different password and stays out of browser JavaScript.
@@ -79,14 +79,14 @@ Earlier models, removed from the working path: `gemma4:12b`, `seriouswebby/paddl
 
 ## Live snapshot
 
-Checked 2 Dec 2026, 19:29 (UTC-6), with `systemctl --user`, `ss`, `nvidia-smi`, and `GET /healthz`. `brief-api` was restarted at 19:17:10 so it loaded the Inkling prompts. A summary had just finished.
+Checked 2 Dec 2026, 20:37 (UTC-6), with `systemctl --user`, `ss`, `nvidia-smi`, and `GET /healthz`. `brief-api` was restarted at 20:35:13 so it loaded the checker fixes. That restart interrupted the article then in progress. The queue is idle, and Strata is unloaded until the next article.
 
 | Unit | Enabled | State |
 | --- | --- | --- |
 | `ollama.service` | disabled | **inactive**, port 11434 closed |
-| `brief-api.service` | enabled | **active**, started 19:17:10, `127.0.0.1:8788` and `0.0.0.0:31281` |
+| `brief-api.service` | enabled | **active**, started 20:35:13, `127.0.0.1:8788` and `0.0.0.0:31281` |
 | `brief-idle.service` | enabled | **active** |
-| `strata-main.service` | disabled | **active**, port 8090, model loaded. GPU 10147 MiB used, 1719 MiB free. |
+| `strata-main.service` | disabled | **inactive**, port 8090 closed. GPU 677 MiB used, 11189 MiB free. The next summary starts it. |
 | `vllm-ocr.service` | disabled | **inactive**, port 8001 closed |
 | `vllm-main.service` | disabled | **inactive**, port 8002 closed. Old Qwen server. |
 
@@ -104,7 +104,7 @@ ARTICLE_MAX_AGE_DAYS=3
 
 `~/.config/brief/endpoints.json` is mode `0600` and has one endpoint, name `herald`, base `https://heraldfox.com`. The key is in that file. Do not copy it here.
 
-`GET /healthz` returned `{"ok": true, "state": "completed", "sleep_ok": false}`. `GET http://127.0.0.1:8090/health` returned `inkling-2-mini-sq-10`, loaded, context 8192. A live rate during a summary was 57.6 tokens per second writing and about 50 tokens per second reading the prompt. Default route is Ethernet `enp4s0` via `192.168.100.1`. This computer is not reachable from the internet. The Cloudflare tunnel is a separate path.
+`GET /healthz` returned `{"ok": true, "state": "idle", "sleep_ok": false}`. Strata is not loaded, so `GET http://127.0.0.1:8090/health` did not answer. The last loaded check, at 20:35, was `inkling-2-mini-sq-10`, context 8192. A live rate during a summary was 57.6 tokens per second writing and about 50 tokens per second reading the prompt. Default route is Ethernet `enp4s0` via `192.168.100.1`. This computer is not reachable from the internet. The Cloudflare tunnel is a separate path.
 
 Herald Fox counts read at 17:18: `new` 2812, `parsed` 0, `summarized` 1116, `ready` 180, `total` 4108. The length guide was measured at 17:15 from the 1,296 summaries in `summarized` and `ready`: mean 409 characters, English 391 (804), Spanish 437 (492). A saved story is not on the channel front page unless it is among the highest-scored items. Its page is `https://{channel}.heraldfox.com/{es/}article/{id}`.
 
@@ -187,11 +187,12 @@ AI_MODEL=qwen3.5-9b
 
 ## This session
 
-2 Dec 2026, checked 19:29 (UTC-6). `brief-api` is active, started 19:17:10. Strata is loaded with Inkling-2-Mini SQ-10. The queue state is `completed`. `python3 -m brief self-test` passed. Pilo News was not edited. These changes are committed on `main` and pushed to origin.
+2 Dec 2026, checked 20:37 (UTC-6). `brief-api` is active, started 20:35:13. The queue state is `idle`. Strata is unloaded until the next article. `python3 -m brief self-test` passed. Pilo News was not edited. These changes are committed on `main` and pushed to origin.
 
-- Summaries moved from vLLM Qwen3.5-9B to Strata. The model is Inkling-2-Mini SQ-10, served as `inkling-2-mini-sq-10` on `127.0.0.1:8090`. GLM-OCR stays on vLLM port 8001. A probe wrote at 59 tokens per second. A live summary wrote at 57.6.
-- The summary request and the voice pass both carry the checker rules: spoken voice, rhythm, banned words, banned verbs, banned phrases, and the other gates.
-- Qwen3.8-Flash-Next was not installed. A Qwen3.6 launch was refused before any download because Strata would not bind that attempt to `127.0.0.1`.
+- A company name that appears in the article may keep `.com`, `.net`, or `.org`. A period inside `IDScan.net` or `ID.me` is not a sentence break. `http`, `https`, `www`, and a domain the article does not contain still fail.
+- Two sentences under eight words are joined into one sentence. A stock phrase already written in the article is kept. Any other stock phrase is named in the retry. A copied headline is removed from the draft, and the retry quotes that headline.
+- The cybersecurity summary that had been saved with `IDScan. net` was repaired on Herald Fox. The stored text now reads `IDScan.net` and `ID.me`.
+- A first-person paste of an article's own lede can still be stored when the only failed phrase was one the article already used.
 
 ## Repo status
 
