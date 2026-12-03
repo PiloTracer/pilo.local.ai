@@ -288,6 +288,7 @@ def cmd_status(_args):
     for name in (
         "brief-api.service",
         "brief-idle.service",
+        "strata-main.service",
         "vllm-main.service",
         "vllm-ocr.service",
         "ollama.service",
@@ -343,7 +344,7 @@ def cmd_doctor(args):
         print("API unit: still starts Ollama")
     else:
         print("API unit: does not start Ollama")
-    for name in ("brief-vllm-main", "brief-vllm-ocr"):
+    for name in ("brief-strata", "brief-vllm-ocr"):
         path = Path.home() / ".local" / "bin" / name
         print(f"{name}: {'present' if path.exists() else 'missing'}")
     endpoints = config.CONFIG_DIR / "endpoints.json"
@@ -508,9 +509,13 @@ def cmd_self_test(_args):
         + "."
     )
     assert 520 < len(roomy) <= 1600, len(roomy)
-    from brief.article import SUMMARY_AIM
+    from brief.article import SUMMARY_AIM, _rules
 
     assert len(roomy) > SUMMARY_AIM["en"]
+    english_rules = _rules("en")
+    spanish_rules = _rules("es")
+    assert "leverage" in english_rules and "eight words" in english_rules
+    assert "apalancar" in spanish_rules and "ocho palabras" in spanish_rules
     ok, reason = check_summary(prepare_summary(roomy, "en"), "A round table on new campuses", excerpt="The grid is tight.")
     assert ok, (reason, len(roomy))
     one_sentence = (

@@ -1,4 +1,4 @@
-"""Start and stop the one vLLM server that fits on this GPU."""
+"""Start and stop the one model server that fits on this GPU."""
 
 import logging
 import subprocess
@@ -13,10 +13,12 @@ log = logging.getLogger("brief")
 
 OLLAMA = "ollama.service"
 UNITS = {
-    "main": "vllm-main.service",
+    "main": "strata-main.service",
     "ocr": "vllm-ocr.service",
 }
-START_BUDGET = 300
+# The old summary server. Stop it so it cannot keep the card while Strata starts.
+LEGACY = ("vllm-main.service",)
+START_BUDGET = 600
 _current = None
 
 
@@ -95,6 +97,8 @@ def stop_all():
     global _current
     _stop(UNITS["main"])
     _stop(UNITS["ocr"])
+    for unit in LEGACY:
+        _stop(unit)
     _stop(OLLAMA)
     _current = None
 
@@ -117,6 +121,8 @@ def ensure(settings, kind):
         _halt_if_stopped()
         _stop(OLLAMA)
         _stop(UNITS[other])
+        for unit in LEGACY:
+            _stop(unit)
         if ready(settings, kind):
             _current = kind
             return kind

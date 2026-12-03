@@ -75,7 +75,7 @@ def _engine_probe(settings):
     if now - cached["at"] < 5:
         return cached
     units = (
-        ("vllm-main.service", "main", settings.vllm_url.rstrip("/") + "/models"),
+        ("strata-main.service", "main", settings.vllm_url.rstrip("/") + "/models"),
         ("vllm-ocr.service", "ocr", settings.ocr_url.rstrip("/") + "/models"),
     )
     result = subprocess.run(

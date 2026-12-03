@@ -117,12 +117,12 @@ def _settings_from(data):
     iface, ip, mac = lan_facts()
     minutes = int(data.get("IDLE_MINUTES", "15"))
     return Settings(
-        model=data.get("MODEL", "qwen3.5-9b"),
+        model=data.get("MODEL", "inkling-2-mini"),
         ocr_model=data.get("OCR_MODEL", "glm-ocr"),
         idle_minutes=max(5, minutes),
         port=int(data["PORT"]),
         local_port=LOCAL_PORT,
-        vllm_url=data.get("VLLM_URL", "http://127.0.0.1:8002/v1").rstrip("/"),
+        vllm_url=data.get("VLLM_URL", "http://127.0.0.1:8090/v1").rstrip("/"),
         ocr_url=data.get("OCR_URL", "http://127.0.0.1:8001/v1").rstrip("/"),
         token=data["TOKEN"],
         article_max_age_days=max(1, int(data.get("ARTICLE_MAX_AGE_DAYS", "3"))),
@@ -141,10 +141,10 @@ def ensure():
         data["TOKEN"] = secrets.token_urlsafe(32)
     if not data.get("PORT"):
         data["PORT"] = str(secrets.randbelow(25000) + 20000)
-    data.setdefault("MODEL", "qwen3.5-9b")
+    data.setdefault("MODEL", "inkling-2-mini")
     data.setdefault("OCR_MODEL", "glm-ocr")
     data.setdefault("IDLE_MINUTES", "15")
-    data.setdefault("VLLM_URL", "http://127.0.0.1:8002/v1")
+    data.setdefault("VLLM_URL", "http://127.0.0.1:8090/v1")
     data.setdefault("OCR_URL", "http://127.0.0.1:8001/v1")
     data.setdefault("ARTICLE_MAX_AGE_DAYS", "3")
     data["IDLE_MINUTES"] = str(max(5, int(data["IDLE_MINUTES"])))
