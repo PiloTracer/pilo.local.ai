@@ -66,7 +66,7 @@ When the server has a URL, or the full article, call `POST /v1/articles` instead
 {"title": "Harbor ferry adds a sailing", "url": "https://publisher.example/story", "content": "full article text", "publisher": "North Line"}
 ```
 
-The reply has the components Pilo News stores: `title`, `url`, `publisher`, `published_at`, `language`, `excerpt`, and `summaries.en` plus `summaries.es`. Each summary is continuous prose in the story's facts only. A short summary is enough. A longer one is kept.
+The reply has the components Pilo News stores: `title`, `url`, `publisher`, `published_at`, `language`, `excerpt`, and `summaries.en` plus `summaries.es`. `title` is a rewrite of the headline: the wording changes, and the facts stay those of the original headline and the article. Each summary is continuous prose in the story's facts only. A short summary is enough. A longer one is kept.
 
 To read text from a scan, send `POST /v1/ocr`:
 

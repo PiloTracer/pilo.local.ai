@@ -54,6 +54,120 @@ def _summarize(_settings, document, language):
     return SUMMARY, "ok"
 
 
+def _run_rewritten_title(root):
+    from brief.queue import poll_once
+
+    store = PartnerStore()
+    store.add(
+        id="art-title",
+        content="The harbor ferry carried 1200 people on the stored paragraph about the new sailing.",
+        language="en",
+        title="Harbor ferry adds a sailing",
+    )
+    httpd, base = serve_partner(store)
+    try:
+        add_endpoint("herald", base, store.key, root=root)
+
+        def transport(method, url, token, payload):
+            from brief.queue import partner_request
+
+            return partner_request(method, url, token, payload, timeout=5)
+
+        def summarize_fn(_settings, document, language):
+            return SUMMARY, "ok", "Morning crossing carries 1200 people", "ok"
+
+        poll_once(
+            _Settings(),
+            {"state": "idle"},
+            root=root,
+            persist=lambda _settings: None,
+            transport=transport,
+            summarize_fn=summarize_fn,
+            ensure=lambda *_args: None,
+            stop_models=lambda: None,
+        )
+        saved = store.articles["art-title"]
+        assert saved["title"] == "Morning crossing carries 1200 people", saved["title"]
+        assert saved["summary"] == SUMMARY
+        assert store.patches[-1]["body"]["title"] == saved["title"]
+    finally:
+        httpd.shutdown()
+
+    store = PartnerStore()
+    store.add(
+        id="art-same",
+        content="The harbor ferry carried 1200 people on the stored paragraph about the new sailing.",
+        language="en",
+        title="Harbor ferry adds a sailing",
+    )
+    httpd, base = serve_partner(store)
+    try:
+        add_endpoint("herald", base, store.key, root=root)
+
+        def transport(method, url, token, payload):
+            from brief.queue import partner_request
+
+            return partner_request(method, url, token, payload, timeout=5)
+
+        def summarize_fn(_settings, document, language):
+            return SUMMARY, "ok", "Harbor ferry adds a sailing", "unchanged-title"
+
+        poll_once(
+            _Settings(),
+            {"state": "idle"},
+            root=root,
+            persist=lambda _settings: None,
+            transport=transport,
+            summarize_fn=summarize_fn,
+            ensure=lambda *_args: None,
+            stop_models=lambda: None,
+        )
+        saved = store.articles["art-same"]
+        assert saved["title"] == "Harbor ferry adds a sailing"
+        assert not saved.get("summary")
+    finally:
+        httpd.shutdown()
+
+
+def _run_local_retries(root):
+    """The queue runs the article once. A failed title does not run the summary again."""
+    from brief.queue import poll_once
+
+    text = "The harbor ferry carried 1200 people on the stored paragraph about the new sailing."
+    store = PartnerStore()
+    store.add(id="art-once", content=text, language="en", title="Harbor ferry adds a sailing")
+    httpd, base = serve_partner(store)
+    calls = []
+    try:
+        add_endpoint("herald", base, store.key, root=root)
+
+        def transport(method, url, token, payload):
+            from brief.queue import partner_request
+
+            return partner_request(method, url, token, payload, timeout=5)
+
+        def summarize_fn(_settings, document, language):
+            calls.append(document.get("text") or "")
+            return SUMMARY, "ok", "Harbor ferry adds a sailing", "unchanged-title"
+
+        _reset_poll()
+        poll_once(
+            _Settings(),
+            {"state": "idle"},
+            root=root,
+            persist=lambda _settings: None,
+            transport=transport,
+            summarize_fn=summarize_fn,
+            ensure=lambda *_args: None,
+            stop_models=lambda: None,
+        )
+        assert calls == [text], calls
+        assert store.posts == []
+        assert not store.articles["art-once"].get("summary")
+    finally:
+        httpd.shutdown()
+
+
 def _run_source_fetch(root):
     store = PartnerStore()
     store.add(
@@ -1063,6 +1177,10 @@ def run():
             _run_force(Path(tmp) / "force")
             _run_pause(Path(tmp) / "pause")
             _run_source_fetch(Path(tmp) / "source")
+            _reset_poll()
+            _run_rewritten_title(Path(tmp) / "title")
+            _reset_poll()
+            _run_local_retries(Path(tmp) / "local-retry")
             _run_stored_text(Path(tmp) / "stored")
             _run_stop(Path(tmp) / "stop")
             _run_partner(Path(tmp) / "partner")

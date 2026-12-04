@@ -566,11 +566,116 @@ def cmd_self_test(_args):
         + "."
     )
     assert 520 < len(roomy) <= 1600, len(roomy)
-    from brief.article import SUMMARY_AIM, _rules
+    from brief.article import SUMMARY_LIMIT, _rules
 
-    assert len(roomy) > SUMMARY_AIM["en"]
+    assert SUMMARY_LIMIT == 450
+    assert len(roomy) > SUMMARY_LIMIT
     english_rules = _rules("en")
     spanish_rules = _rules("es")
+    assert "Limit the summary to 450 characters" in english_rules
+    assert "Limita el resumen a 450 caracteres" in spanish_rules
+    from brief.article import TITLE_MAX, _title_rules, check_title
+
+    assert TITLE_MAX == 180
+    assert "Aim for about 180 characters" in _title_rules("en")
+    assert "Apunta a unos 180 caracteres" in _title_rules("es")
+    assert "must not be the original headline" in _title_rules("en")
+    assert "No repitas el titular original" in _title_rules("es")
+    ferry = "The harbor ferry carried 1200 people across the bay."
+    long_headline = "North Line adds another harbor crossing " + ("this morning " * 20)
+    assert len(long_headline) > TITLE_MAX
+    ok, reason = check_title(long_headline.strip(), "Harbor ferry adds a sailing", ferry)
+    assert ok, (reason, len(long_headline))
+    ok, reason = check_title(
+        "North Line adds another harbor crossing",
+        "Harbor ferry adds a sailing",
+        ferry,
+    )
+    assert ok, reason
+    ok, reason = check_title("Harbor ferry adds a sailing", "Harbor ferry adds a sailing", ferry)
+    assert reason == "unchanged-title"
+    ok, reason = check_title(
+        "Harbor ferry adds a sailing this morning",
+        "Harbor ferry adds a sailing",
+        ferry,
+    )
+    assert reason == "unchanged-title", reason
+    ok, reason = check_title(
+        "The harbor ferry carried 1200 people",
+        "Harbor ferry adds a sailing",
+        ferry,
+    )
+    assert reason == "copied-opening", reason
+    ok, reason = check_title(
+        "A harbor crossing for 1400 people",
+        "Harbor ferry adds a sailing",
+        ferry,
+    )
+    assert reason == "invented-number", reason
+    ok, reason = check_title(
+        "The morning crossing carried 1200 people",
+        "Harbor ferry adds a sailing",
+        ferry,
+    )
+    assert ok, (reason,)
+    sec = "SEC Charges Freedom Holding Corp. and CEO Timur Turlov with Fraud"
+    ok, reason = check_title(
+        "SEC accuses Freedom Holding Corp. and CEO Timur Turlov of misleading investors",
+        sec,
+        "The SEC charged Freedom Holding and Timur Turlov with fraud over the brokerage.",
+    )
+    assert ok, reason
+    ok, reason = check_title(
+        "SEC charges the firm. Investors were misled about the brokerage.",
+        sec,
+        "The SEC charged Freedom Holding and Timur Turlov with fraud.",
+    )
+    assert reason == "title-shape", reason
+    from brief import article as article_mod
+
+    asks = []
+
+    def fake_ask(_settings, messages, _temperature):
+        text = messages[-1]["content"]
+        if "Original headline:" in text or text.startswith("Rewrite the headline"):
+            asks.append("title")
+            if asks.count("title") < 3:
+                return "SEC charges the firm. Investors were misled about the brokerage."
+            return "SEC accuses Freedom Holding and Timur Turlov of misleading investors"
+        asks.append("summary")
+        return (
+            "The SEC charged Freedom Holding and chief executive Timur Turlov with fraud. "
+            "The complaint says investors were misled about the brokerage business."
+        )
+
+    original_ask = article_mod._ask
+    article_mod._ask = fake_ask
+    try:
+        built = article_mod.build_article(
+            object(),
+            {
+                "title": sec,
+                "text": (
+                    "The SEC charged Freedom Holding and Timur Turlov with fraud. "
+                    "The complaint says investors were misled about the brokerage business."
+                ),
+                "language": "en",
+            },
+            ["en"],
+        )
+    finally:
+        article_mod._ask = original_ask
+    assert asks.count("summary") == 2, asks
+    assert asks.count("title") == 3, asks
+    assert built["summary_status"]["en"] == "ok"
+    assert built["title_status"] == "ok"
+    assert "Freedom Holding and Timur Turlov" in built["title"]
+    ok, reason = check_title(
+        '"Titular: Casi la mitad de los nuevos diagnósticos de VIH en España llegan tarde pese al descenso de casos"',
+        "Casi la mitad de los nuevos diagnósticos de VIH en España llegan tarde pese al descenso de casos",
+        "Los nuevos diagnósticos llegan tarde.",
+    )
+    assert reason == "unchanged-title", reason
     assert "leverage" in english_rules and "eight words" in english_rules
     assert "apalancar" in spanish_rules and "ocho palabras" in spanish_rules
     ok, reason = check_summary(prepare_summary(roomy, "en"), "A round table on new campuses", excerpt="The grid is tight.")

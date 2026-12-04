@@ -446,7 +446,7 @@ def _refused(article):
 def _summary_payload(body):
     return {
         key: body[key]
-        for key in ("summary", "summary_language", "expected_revision")
+        for key in ("title", "summary", "summary_language", "expected_revision")
         if body.get(key) is not None
     }
 
@@ -493,7 +493,24 @@ def default_summarize(settings, document, language):
     from brief.article import build_article
 
     built = build_article(settings, document, [language])
-    return built["summaries"][language], built["summary_status"][language]
+    return (
+        built["summaries"][language],
+        built["summary_status"][language],
+        built["title"],
+        built["title_status"],
+    )
+
+
+def _read_summary(result):
+    """Older tests return the summary alone. A rewrite also returns the new title."""
+    if isinstance(result, tuple) and len(result) >= 4:
+        summary, status, title, title_status = result[:4]
+        return summary, status, title, title_status
+    if isinstance(result, tuple) and len(result) == 3:
+        summary, status, title = result
+        return summary, status, title, "ok"
+    summary, status = result
+    return summary, status, None, "ok"
 
 
 def _document_from_detail(detail, language):
@@ -512,17 +529,45 @@ def _document_from_detail(detail, language):
     return document
 
 
-def _summary_body(article, language, summary, content=None):
-    """The partner write is the summary only. Source text stays on this computer."""
+def _generate(settings, article, document, language, summarize_fn):
+    """One pass. A failed summary or title is retried inside that pass, not by running both again."""
+    from brief import jobs
+
+    jobs.checkpoint()
+    summary, status, title, title_status = _read_summary(summarize_fn(settings, document, language))
+    if status != "ok":
+        raise ValueError(f"summary failed the checker: {status}")
+    _require_title(article, title, title_status)
+    return summary, title, title_status
+
+
+def _require_title(article, title, title_status):
+    """A supplied headline must pass. Callers that omit one leave the stored title."""
+    if title is None and title_status == "ok":
+        return
+    if title_status != "ok":
+        raise ValueError(f"title failed the checker: {title_status}")
+    cleaned = (title or "").strip()
+    original = (article.get("title") or "").strip()
+    if not cleaned or cleaned.casefold() == original.casefold():
+        raise ValueError("title failed the checker: unchanged-title")
+
+
+def _summary_body(article, language, summary, content=None, title=None):
+    """The partner write is the summary and, when it changed, the headline."""
     del content
     summary = clip_for_partner(summary, MAX_SUMMARY)
     if not summary:
         raise ValueError("The summary is empty")
-    return {
+    body = {
         "summary": summary,
         "summary_language": language,
         "expected_revision": int(article["revision"]),
     }
+    cleaned = (title or "").strip()
+    if cleaned:
+        body["title"] = cleaned[:500]
+    return body
 
 
 def _progress(settings, step, article):
@@ -725,6 +770,8 @@ def _handle_one(settings, endpoint, article, source, root, transport, summarize_
     from brief import jobs
 
     jobs.checkpoint()
+    title = None
+    title_status = "ok"
     language = str(article.get("language") or "").lower()
     if language not in {"en", "es"}:
         raise ValueError("The article language is not en or es")
@@ -743,11 +790,9 @@ def _handle_one(settings, endpoint, article, source, root, transport, summarize_
         fresh.setdefault("revision", article.get("revision"))
         language = str(fresh.get("language") or language).lower()
         document = _document_from_detail(fresh, language)
-        summary, status = summarize_fn(settings, document, language)
-        if status != "ok":
-            raise ValueError(f"summary failed the checker: {status}")
+        summary, title, title_status = _generate(settings, fresh, document, language, summarize_fn)
         article = fresh
-        body = _summary_body(fresh, language, summary, None)
+        body = _summary_body(fresh, language, summary, None, title if title_status == "ok" else None)
     elif source == "summarized":
         _progress(settings, "reading", article)
         if article.get("source_text_status") == "ok" or _good_text(article):
@@ -793,11 +838,14 @@ def _handle_one(settings, endpoint, article, source, root, transport, summarize_
         if source == "fetch" and ensure is not None:
             ensure(settings, "main")
         _progress(settings, "summarizing", article)
-        summary, status = summarize_fn(settings, document, language)
-        if status != "ok":
-            raise ValueError(f"summary failed the checker: {status}")
-        body = _summary_body(article, language, summary, document.get("text") or "")
+        summary, title, title_status = _generate(settings, article, document, language, summarize_fn)
+        body = _summary_body(
+            article, language, summary, document.get("text") or "", title if title_status == "ok" else None
+        )
     jobs.checkpoint()
+    if title_status == "ok" and (title or "").strip():
+        article = dict(article)
+        article["title"] = str(title).strip()[:500]
     _progress(settings, "writing", article)
     stage_result(root, endpoint["name"], article["id"], body)
     result = _send(endpoint, article["id"], body, transport)
@@ -1106,7 +1154,7 @@ def process_batch(settings, task, items, *, root, transport, summarize_fn, ensur
                         cooldown,
                         article.get("id"),
                         now,
-                        summary=message.startswith("summary failed the checker"),
+                        summary=message.startswith(("summary failed the checker", "title failed the checker")),
                     )
                     continue
                 if result.get("_terminal"):
