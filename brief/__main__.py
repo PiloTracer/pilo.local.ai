@@ -566,14 +566,20 @@ def cmd_self_test(_args):
         + "."
     )
     assert 520 < len(roomy) <= 1600, len(roomy)
-    from brief.article import SUMMARY_LIMIT, _rules
+    from brief.article import PROMPTS, SUMMARY_LIMIT, VOICE, _rules
 
     assert SUMMARY_LIMIT == 450
     assert len(roomy) > SUMMARY_LIMIT
     english_rules = _rules("en")
     spanish_rules = _rules("es")
-    assert "Limit the summary to 450 characters" in english_rules
-    assert "Limita el resumen a 450 caracteres" in spanish_rules
+    assert "fewer than 450 characters" in english_rules
+    assert "menos de 450 caracteres" in spanish_rules
+    assert "fewer than 450 characters" in PROMPTS["en"]["system"].format(limit=SUMMARY_LIMIT)
+    assert "fewer than {limit} characters" in PROMPTS["en"]["user"]
+    assert "menos de 450 caracteres" in PROMPTS["es"]["system"].format(limit=SUMMARY_LIMIT)
+    assert "menos de {limit} caracteres" in PROMPTS["es"]["user"]
+    assert "fewer than {limit} characters" in VOICE["en"]["system"]
+    assert "menos de {limit} caracteres" in VOICE["es"]["system"]
     from brief.article import TITLE_MAX, _title_rules, check_title
 
     assert TITLE_MAX == 180
@@ -713,6 +719,8 @@ def cmd_self_test(_args):
 
     assert _voice_keeps_draft(four, four)
     assert not _voice_keeps_draft(four, one_sentence)
+    assert _voice_keeps_draft("a" * 800, "b" * 400)
+    assert not _voice_keeps_draft("a" * 400, "b" * 200)
     packed = ("Regulators published the new filing rule for every bank this week. " * 80).strip()
     clipped = clip_for_partner(packed, 4000)
     assert len(clipped) <= 4000 and clipped.endswith(".")
