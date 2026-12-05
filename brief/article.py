@@ -702,6 +702,12 @@ def retry_instruction(reason, language, draft="", title=""):
             text = f'No incluyas este titular: "{shown}". ' + text
         else:
             text = f'Do not include this headline: "{shown}". ' + text
+    if code == "unchanged-title" and (title or "").strip():
+        shown = title.strip()
+        if language == "es":
+            text = f'No incluyas este titular: "{shown}". ' + text
+        else:
+            text = f'Do not include this headline: "{shown}". ' + text
     return text
 
 
@@ -737,6 +743,73 @@ def present_title(value):
         if len(text) >= 2 and wraps.get(text[0]) == text[-1]:
             text = text[1:-1].strip()
     return text.rstrip(".").strip()
+
+
+def _title_pieces(raw):
+    """Separate a second headline the model glued on without a line break.
+
+    "McDonald" stays one word. A long line that runs into a new capital, as in
+    "policyHoward", is two headlines.
+    """
+    pieces = []
+    for line in re.split(r"[\r\n]+", raw or ""):
+        line = line.strip()
+        if not line:
+            continue
+        parts = re.split(r"(?<=[a-z])(?=[A-Z])", line)
+        buf = ""
+        for part in parts:
+            if buf and buf[-1:].islower() and part[:1].isupper() and len(buf.split()) >= 4:
+                pieces.append(buf.strip())
+                buf = part
+            else:
+                buf += part
+        if buf.strip():
+            pieces.append(buf.strip())
+    return pieces
+
+
+def _drop_original_prefix(candidate, original):
+    """Drop a leading copy of the original when at least four words follow it."""
+    old = _title_key(original)
+    if not old:
+        return None
+    spans = list(re.finditer(r"[0-9A-Za-zÁÉÍÓÚÜÑáéíóúüñ]+", candidate or ""))
+    tokens = [span.group(0).casefold() for span in spans]
+    if len(tokens) < len(old) or tokens[: len(old)] != old:
+        return None
+    rest = (candidate or "")[spans[len(old) - 1].end() :]
+    rest = rest.lstrip(" \t:|-–—").strip()
+    if len(_title_key(rest)) < 4:
+        return None
+    return rest
+
+
+def choose_title(raw, original, excerpt=""):
+    """Pick a headline from the reply that is not the original.
+
+    A second line, or a line glued on without a space, is tried on its own.
+    A leading copy of the original is removed when at least four words follow it.
+    """
+    pieces = _title_pieces(raw)
+    if not pieces:
+        return "", "empty"
+    last_reason = "empty"
+    for piece in pieces:
+        ok, reason = check_title(piece, original, excerpt)
+        if ok:
+            return fit_title(piece), "ok"
+        last_reason = reason
+    for piece in pieces:
+        dropped = _drop_original_prefix(piece, original)
+        if not dropped:
+            continue
+        ok, reason = check_title(dropped, original, excerpt)
+        if ok:
+            return fit_title(dropped), "ok"
+        last_reason = reason
+    shown = present_title(raw)
+    return (shown or "")[:300], last_reason
 
 
 def title_unchanged(original, rewritten):
@@ -1084,16 +1157,25 @@ def _one_title(settings, *, title, excerpt, language):
     tries = 1 + REWRITE_RETRIES
     for attempt in range(tries):
         try:
-            last = present_title(_ask(settings, messages, 0.4))
+            raw = _ask(settings, messages, 0.4)
         except SummaryError as exc:
             reason = "model"
             log.warning("title attempt %s/%s failed: %s", attempt + 1, tries, exc)
             if attempt + 1 >= tries:
                 raise
             continue
-        ok, reason = check_title(last, title, excerpt)
-        if ok:
-            return fit_title(last), "ok"
+        chosen, reason = choose_title(raw, title, excerpt)
+        if reason == "ok":
+            log.info("title attempt %s/%s accepted: %s", attempt + 1, tries, chosen[:180])
+            return chosen, "ok"
+        last = present_title(raw)
+        log.info(
+            "title attempt %s/%s rejected (%s): %s",
+            attempt + 1,
+            tries,
+            reason,
+            (last or "")[:180],
+        )
         if attempt + 1 >= tries:
             break
         messages = messages[:2] + [

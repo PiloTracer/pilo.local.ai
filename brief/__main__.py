@@ -606,6 +606,40 @@ def cmd_self_test(_args):
         ferry,
     )
     assert reason == "unchanged-title", reason
+    from brief.article import choose_title, retry_instruction as title_retry
+
+    kept, reason = choose_title(
+        "Morning Docket 12.04.26: AI, State Department, judicial nominee, immigration rights",
+        "Morning Docket: 12.04.26",
+        "A morning list of AI lawsuits and a judicial nominee.",
+    )
+    assert reason == "ok", (reason, kept)
+    assert kept.lower().startswith("ai"), kept
+    assert "morning docket" not in kept.lower()
+    glued = (
+        "How Appealing Weekly Roundup: Texas book ratings law, Newsom Supreme Court pick"
+        "Howard Bashman's How Appealing roundup: Texas book ratings law and the Steinberg nomination"
+    )
+    kept, reason = choose_title(
+        glued,
+        "How Appealing Weekly Roundup",
+        "Howard Bashman rounds up the week.",
+    )
+    assert reason == "ok", (reason, kept)
+    assert kept.startswith("Howard Bashman"), kept
+    kept, reason = choose_title(
+        "Harbor ferry adds a sailing this morning",
+        "Harbor ferry adds a sailing",
+        ferry,
+    )
+    assert reason == "unchanged-title", (reason, kept)
+    quoted = title_retry(
+        "unchanged-title",
+        "en",
+        "Morning Docket 12.04.26: AI news today",
+        "Morning Docket: 12.04.26",
+    )
+    assert 'Do not include this headline: "Morning Docket: 12.04.26"' in quoted
     ok, reason = check_title(
         "The harbor ferry carried 1200 people",
         "Harbor ferry adds a sailing",
