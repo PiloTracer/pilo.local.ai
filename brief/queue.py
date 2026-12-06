@@ -25,6 +25,8 @@ RETRY_SECONDS = 120
 DEFAULT_ARTICLE_DAYS = 3
 LIST_PAGE = 100
 MAX_LIST_PAGES = 40
+FETCH_CAP = 4
+WEEK_SECONDS = 7 * 86400
 
 
 class EndpointError(Exception):
@@ -202,18 +204,21 @@ def _data(result):
     return body
 
 
-def _list_url(endpoint, processing, limit, cursor=None, source_text=None):
+def _list_url(endpoint, processing, limit, cursor=None, source_text=None, industry=None, published_from=None):
     params = {
         "processing": processing,
         "status": endpoint.get("status") or "published",
         "limit": str(limit),
     }
-    if endpoint.get("industry"):
-        params["industry"] = endpoint["industry"]
+    chosen = industry if industry is not None else endpoint.get("industry")
+    if chosen:
+        params["industry"] = chosen
     if endpoint.get("language"):
         params["language"] = endpoint["language"]
     if source_text:
         params["source_text"] = source_text
+    if published_from:
+        params["published_from"] = published_from
     if cursor:
         params["cursor"] = cursor
     return endpoint["base_url"].rstrip("/") + "/v1/partner/articles?" + urllib.parse.urlencode(params)
@@ -345,32 +350,121 @@ def hold(cooldown, article_id, now, seconds=RETRY_SECONDS):
     return row
 
 
-def choose_batch(groups, cooldown, now, limit, max_age=None):
-    """Prefer text Herald Fox already holds. Ask for a page only when that text is missing."""
+def _desk_name(article):
+    return str((article or {}).get("industry") or "").strip()
+
+
+def _pace_seconds(error):
+    text = str(error or "").lower()
+    marker = "next try in "
+    start = text.find(marker)
+    if start < 0:
+        return None
+    digits = []
+    for ch in text[start + len(marker) :]:
+        if ch.isdigit():
+            digits.append(ch)
+        else:
+            break
+    if not digits:
+        return None
+    return int("".join(digits))
+
+
+def _temporary_source_error(article):
+    """A short pace or a give-up can be asked again. A refusal cannot."""
+    if _refused(article):
+        return False
+    error = str((article or {}).get("source_text_error") or "").lower()
+    if not error:
+        return False
+    wait = _pace_seconds(error)
+    if wait is not None and wait >= WEEK_SECONDS:
+        return False
+    marks = (
+        "being paced",
+        "rate_limited",
+        "slow down",
+        "gave up",
+        "stayed unavailable",
+        "http 5",
+        "fetch failed",
+        "timed out",
+        "timeout",
+    )
+    return any(mark in error for mark in marks)
+
+
+def choose_batch(groups, cooldown, now, limit, max_age=None, start_after=None):
+    """One article from each desk, then the next desk. Stored text on that desk wins."""
     if max_age is None:
         max_age = article_max_age()
-    summaries = []
-    fetches = []
+    queues = {}
+    order = []
+
+    def _add(desk, item, bucket):
+        if desk not in queues:
+            queues[desk] = {"summary": [], "fetch": [], "again": []}
+            order.append(desk)
+        queues[desk][bucket].append(item)
+
     for group in groups:
         endpoint = group["endpoint"]
         for article in group.get("ready") or []:
             if retryable(cooldown, article, now, max_age):
-                summaries.append((endpoint, article, "ready"))
+                _add(_desk_name(article), (endpoint, article, "ready"), "summary")
         for article in group.get("parsed") or []:
             if retryable(cooldown, article, now, max_age):
-                summaries.append((endpoint, article, "parsed"))
+                _add(_desk_name(article), (endpoint, article, "parsed"), "summary")
         for article in group.get("new") or []:
             if not retryable(cooldown, article, now, max_age):
                 continue
             if needs_fetch(article):
-                fetches.append((endpoint, article, "fetch"))
+                _add(_desk_name(article), (endpoint, article, "fetch"), "fetch")
             else:
-                summaries.append((endpoint, article, "new"))
-    if summaries:
-        return "summarize", summaries[:limit]
-    if fetches:
-        return "fetch", fetches[: min(limit, 4)]
-    return None, []
+                _add(_desk_name(article), (endpoint, article, "new"), "summary")
+        for article in group.get("again") or []:
+            if retryable(cooldown, article, now, max_age):
+                _add(_desk_name(article), (endpoint, article, "again"), "again")
+    if not order:
+        return None, []
+    start = 0
+    if start_after in order:
+        start = (order.index(start_after) + 1) % len(order)
+    rotated = order[start:] + order[:start]
+    lines = {}
+    for desk in order:
+        bucket = queues[desk]
+        if bucket["summary"]:
+            lines[desk] = bucket["summary"]
+        elif bucket["fetch"]:
+            lines[desk] = bucket["fetch"]
+        else:
+            lines[desk] = bucket["again"]
+    picked = []
+    fetches = 0
+    while len(picked) < limit:
+        took = False
+        for desk in rotated:
+            line = lines[desk]
+            if not line:
+                continue
+            if line[0][2] in {"fetch", "again"} and fetches >= FETCH_CAP:
+                continue
+            item = line.pop(0)
+            picked.append(item)
+            if item[2] in {"fetch", "again"}:
+                fetches += 1
+            took = True
+            if len(picked) >= limit:
+                break
+        if not took:
+            break
+    if not picked:
+        return None, []
+    if any(item[2] in {"ready", "parsed", "new"} for item in picked):
+        return "summarize", picked
+    return "fetch", picked
 
 
 def _outbox_path(root, endpoint_name, article_id):
@@ -669,6 +763,12 @@ def _load_source(endpoint, article, transport, mode="auto"):
         return {"_terminal": status, "article": article}
     if status == "failed" and mode != "again":
         return {"_terminal": status, "article": article}
+    if mode == "again":
+        fresh = article if _temporary_source_error(article) else _get_detail(endpoint, article.get("id"), transport)
+        if isinstance(fresh, dict) and fresh.get("retry_after") and "title" not in fresh and "source_text_error" not in fresh:
+            return fresh
+        if not isinstance(fresh, dict) or not _temporary_source_error(fresh):
+            return {"_terminal": "failed", "article": fresh if isinstance(fresh, dict) else article}
     if status == "expired" and mode != "again":
         fresh = _get_detail(endpoint, article["id"], transport)
         if isinstance(fresh, dict) and fresh.get("retry_after") and "title" not in fresh:
@@ -818,6 +918,8 @@ def _handle_one(settings, endpoint, article, source, root, transport, summarize_
             mode = "stored"
         elif source == "new":
             mode = "now"
+        elif source == "again":
+            mode = "again"
         else:
             mode = article.get("_fetch") or "auto"
         fresh = _take_article(_load_source(endpoint, article, transport, mode), article)
@@ -835,7 +937,7 @@ def _handle_one(settings, endpoint, article, source, root, transport, summarize_
         if fresh.get("revision") is not None:
             article["revision"] = fresh.get("revision")
         jobs.checkpoint()
-        if source == "fetch" and ensure is not None:
+        if source in {"fetch", "again"} and ensure is not None:
             ensure(settings, "main")
         _progress(settings, "summarizing", article)
         summary, title, title_status = _generate(settings, article, document, language, summarize_fn)
@@ -872,14 +974,33 @@ def _page(result):
     return [], None
 
 
-def _walk(endpoint, processing, transport, cooldown, now, want, max_age, source_text=None):
+def _walk(
+    endpoint,
+    processing,
+    transport,
+    cooldown,
+    now,
+    want,
+    max_age,
+    source_text=None,
+    industry=None,
+    published_from=None,
+):
     """Read oldest-first pages until enough articles are still worth doing."""
     found = []
     cursor = None
     for _page_number in range(MAX_LIST_PAGES):
         result = transport(
             "GET",
-            _list_url(endpoint, processing, LIST_PAGE, cursor, source_text=source_text),
+            _list_url(
+                endpoint,
+                processing,
+                LIST_PAGE,
+                cursor,
+                source_text=source_text,
+                industry=industry,
+                published_from=published_from,
+            ),
             endpoint["token"],
             None,
         )
@@ -930,6 +1051,122 @@ def _collect(endpoints, transport, limit, cooldown, now, max_age=None):
                 break
             group[source] = rows
             remaining -= len(rows)
+        groups.append(group)
+    return groups, None
+
+
+def _published_from(now, max_age):
+    return datetime.fromtimestamp(now - max_age, timezone.utc).isoformat()
+
+
+def discover_desks(base_url, transport, token):
+    """Enabled desks, in the order Herald Fox lists them. Empty when the list is missing."""
+    result = transport("GET", str(base_url).rstrip("/") + "/v1/desks", token, None)
+    if int(result.get("status") or 0) != 200:
+        return []
+    rows = _data(result)
+    if not isinstance(rows, list):
+        return []
+    slugs = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        slug = str(row.get("slug") or "").strip()
+        if slug and slug not in slugs:
+            slugs.append(slug)
+    return slugs
+
+
+def _turn_path(root):
+    return _root(root) / "desk-turn.json"
+
+
+def load_desk_turn(root):
+    path = _turn_path(root)
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    last = data.get("last")
+    return str(last) if last else None
+
+
+def save_desk_turn(root, industry):
+    path = _turn_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({"last": industry or ""}) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _adopt(group, key, rows, problem):
+    if problem and problem.get("retry_after"):
+        return problem
+    if problem and problem.get("status") != 200:
+        group["error"] = problem.get("error") or f"HTTP {problem.get('status')}"
+        return None
+    group[key].extend(rows)
+    return None
+
+
+def _collect_desks(endpoints, desks, transport, limit, cooldown, now, max_age=None):
+    """Oldest eligible article on each desk. A desk with no stored text still gets a turn."""
+    if max_age is None:
+        max_age = article_max_age()
+    published_from = _published_from(now, max_age)
+    groups = []
+    for endpoint in endpoints:
+        slugs = [endpoint["industry"]] if endpoint.get("industry") else list(desks)
+        group = {
+            "endpoint": endpoint,
+            "parsed": [],
+            "ready": [],
+            "new": [],
+            "again": [],
+            "summarized": [],
+            "error": None,
+        }
+        for slug in slugs:
+            if group.get("error"):
+                break
+            parsed, problem = _walk(
+                endpoint, "parsed", transport, cooldown, now, limit, max_age,
+                industry=slug, published_from=published_from,
+            )
+            stopped = _adopt(group, "parsed", parsed, problem)
+            if stopped:
+                return groups, stopped
+            if group.get("error"):
+                break
+            ready, problem = _walk(
+                endpoint, "new", transport, cooldown, now, limit, max_age,
+                source_text="ok", industry=slug, published_from=published_from,
+            )
+            stopped = _adopt(group, "ready", ready, problem)
+            if stopped:
+                return groups, stopped
+            if group.get("error") or parsed or ready:
+                continue
+            missing, problem = _walk(
+                endpoint, "new", transport, cooldown, now, FETCH_CAP, max_age,
+                source_text="none", industry=slug, published_from=published_from,
+            )
+            stopped = _adopt(group, "new", missing, problem)
+            if stopped:
+                return groups, stopped
+            if group.get("error") or missing:
+                continue
+            failed, problem = _walk(
+                endpoint, "new", transport, cooldown, now, FETCH_CAP, max_age,
+                source_text="failed", industry=slug, published_from=published_from,
+            )
+            stopped = _adopt(group, "again", failed, problem)
+            if stopped:
+                return groups, stopped
         groups.append(group)
     return groups, None
 
@@ -1056,14 +1293,29 @@ def poll_once(
         log.exception("could not correct a fetch result")
     cooldown = load_cooldown(root)
     max_age = article_max_age(settings)
-    groups, limited = _collect(cfg["endpoints"], transport, cfg["batch_limit"], cooldown, now, max_age)
+    desks = []
+    if cfg["endpoints"]:
+        first = cfg["endpoints"][0]
+        try:
+            desks = discover_desks(first["base_url"], transport, first["token"])
+        except Exception:
+            log.exception("could not list desks")
+            desks = []
+    if desks:
+        groups, limited = _collect_desks(
+            cfg["endpoints"], desks, transport, cfg["batch_limit"], cooldown, now, max_age
+        )
+    else:
+        groups, limited = _collect(cfg["endpoints"], transport, cfg["batch_limit"], cooldown, now, max_age)
     if limited and limited.get("retry_after"):
         _remember(persist, settings, empty_polls=0, sleep_armed=False, last_error="endpoint asked to slow down")
         return limited["retry_after"]
     errors = [group["error"] for group in groups if group.get("error")]
     if errors:
         _remember(persist, settings, last_error=errors[0])
-    task, items = choose_batch(groups, cooldown, now, cfg["batch_limit"], max_age)
+    task, items = choose_batch(
+        groups, cooldown, now, cfg["batch_limit"], max_age, start_after=load_desk_turn(root)
+    )
     if not items:
         count = int(activity.poll_state()["empty_polls"]) + 1
         armed = count >= cfg["empty_polls"]
@@ -1076,6 +1328,11 @@ def poll_once(
                 log.info("no runnable work; empty poll %s/%s", count, cfg["empty_polls"])
         return cfg["poll_seconds"]
     _remember(persist, settings, empty_polls=0, sleep_armed=False, last_error=errors[0] if errors else None)
+    save_desk_turn(root, items[-1][1].get("industry") or "")
+    log.info(
+        "desk turn: %s",
+        ", ".join(f"{article.get('industry') or '?'} ({source})" for _endpoint, article, source in items),
+    )
     try:
         result = process_batch(
             settings,

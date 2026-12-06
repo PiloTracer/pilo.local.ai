@@ -558,6 +558,104 @@ def _run_batch_order():
     assert items == []
 
 
+def _run_desk_round():
+    from datetime import datetime, timezone
+    from urllib.parse import parse_qs, urlparse
+
+    from brief.queue import _collect_desks, _temporary_source_error
+
+    endpoint = {"name": "herald", "base_url": "https://heraldfox.com", "token": "t", "status": "published"}
+    legal = {"id": "l1", "industry": "legal", "language": "en", "source_text_status": "ok"}
+    legal_next = {"id": "l2", "industry": "legal", "language": "en", "source_text_status": "ok"}
+    digital = {"id": "d1", "industry": "digital-technology", "language": "en", "source_text_status": None}
+    groups = [
+        {
+            "endpoint": endpoint,
+            "ready": [legal, legal_next],
+            "parsed": [],
+            "new": [digital],
+            "again": [],
+            "error": None,
+        }
+    ]
+    task, items = choose_batch(groups, {}, 0, 8)
+    assert task == "summarize"
+    assert [item[1]["id"] for item in items] == ["l1", "d1", "l2"]
+    assert [item[2] for item in items] == ["ready", "fetch", "ready"]
+    task, items = choose_batch(groups, {}, 0, 8, start_after="legal")
+    assert items[0][1]["id"] == "d1"
+    assert items[0][2] == "fetch"
+    paced = {
+        "id": "paced",
+        "industry": "digital-technology",
+        "language": "en",
+        "source_text_status": "failed",
+        "source_text_error": "host is being paced (rate_limited); next try in 3200s",
+    }
+    assert _temporary_source_error(paced)
+    assert not _temporary_source_error(
+        {"source_text_error": "host is being paced (rate_limited); next try in 700000s"}
+    )
+    assert not _temporary_source_error({"source_text_error": "publisher login wall"})
+    task, items = choose_batch(
+        [{"endpoint": endpoint, "ready": [], "parsed": [], "new": [], "again": [paced], "error": None}],
+        {},
+        0,
+        8,
+    )
+    assert task == "fetch"
+    assert items[0][2] == "again"
+    now = 1_800_000_000
+    young = datetime.fromtimestamp(now - 3600, timezone.utc).isoformat()
+    catalog = {
+        ("legal", "parsed"): [],
+        ("legal", "ok"): [
+            {
+                "id": "legal-ok",
+                "industry": "legal",
+                "language": "en",
+                "published_at": young,
+                "source_text_status": "ok",
+            }
+        ],
+        ("digital-technology", "parsed"): [],
+        ("digital-technology", "ok"): [],
+        ("digital-technology", "none"): [],
+        ("digital-technology", "failed"): [
+            {
+                "id": "digital-paced",
+                "industry": "digital-technology",
+                "language": "en",
+                "published_at": young,
+                "source_text_status": "failed",
+                "source_text_error": "host is being paced (rate_limited); next try in 40s",
+            }
+        ],
+    }
+
+    def transport(_method, url, _token, _payload):
+        query = parse_qs(urlparse(url).query)
+        industry = (query.get("industry") or [""])[0]
+        source = (query.get("source_text") or [None])[0]
+        processing = (query.get("processing") or [""])[0]
+        rows = catalog.get((industry, source or processing), [])
+        assert query.get("published_from"), url
+        return {"status": 200, "data": {"data": rows, "meta": {}}, "retry_after": None, "error": None}
+
+    groups, problem = _collect_desks(
+        [endpoint],
+        ["legal", "digital-technology"],
+        transport,
+        8,
+        {},
+        now,
+    )
+    assert problem is None
+    task, items = choose_batch(groups, {}, now, 8)
+    assert [item[1]["id"] for item in items] == ["legal-ok", "digital-paced"]
+    assert [item[2] for item in items] == ["ready", "again"]
+
+
 def _run_retry(root):
     from brief.queue import ask_retry, prepare_retry
 
@@ -1166,6 +1264,7 @@ def run():
             _run_retry(Path(tmp) / "retry")
             _run_summary_age()
             _run_batch_order()
+            _run_desk_round()
             _run_expired_refusal()
             _run_text_preference()
             _run_paced(Path(tmp) / "paced")

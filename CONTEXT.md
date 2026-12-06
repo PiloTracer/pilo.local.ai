@@ -1,6 +1,6 @@
 # Context
 
-Last checked: 4 Dec 2026, 15:02 (UTC-6), on this computer.
+Last checked: 6 Dec 2026, 16:22 (UTC-6), on this computer.
 
 Read this file at the start of a session. After you change services, models, ports, units, or the public path, update **Live snapshot** and **Next work** before you finish. Keep secrets out of this file. The token, key, and certificate stay in `~/.config/brief/`.
 
@@ -79,14 +79,14 @@ Earlier models, removed from the working path: `gemma4:12b`, `seriouswebby/paddl
 
 ## Live snapshot
 
-Checked 4 Dec 2026, 15:02 (UTC-6), with `systemctl --user` and `GET /healthz`. `brief-api` was restarted at 15:02:19 so a long headline is no longer rejected. The queue was `preparing`. Sleep is not armed.
+Checked 6 Dec 2026, 16:22 (UTC-6), with `systemctl --user` and `GET /healthz`. `brief-api` was restarted at 16:16:36 so each pass takes one article from every desk before any desk gets a second. Sleep is not armed.
 
 | Unit | Enabled | State |
 | --- | --- | --- |
 | `ollama.service` | disabled | **inactive**, port 11434 closed |
-| `brief-api.service` | enabled | **active**, started 15:02:19, `127.0.0.1:8788` and `0.0.0.0:31281` |
-| `brief-idle.service` | enabled | **active** |
-| `strata-main.service` | disabled | **active**, still loading. GPU 494 MiB used, 11372 MiB free. |
+| `brief-api.service` | enabled | **active**, started 16:16:36, `127.0.0.1:8788` and `0.0.0.0:31281` |
+| `brief-idle.service` | enabled | **active**, started 10:58:44 |
+| `strata-main.service` | disabled | **active**, started 16:18:41, `inkling-2-mini-sq-10` on 8090. GPU 10062 MiB used, 1804 MiB free. |
 | `vllm-ocr.service` | disabled | **inactive**, port 8001 closed |
 | `vllm-main.service` | disabled | **inactive**, port 8002 closed. Old Qwen server. |
 
@@ -104,9 +104,9 @@ ARTICLE_MAX_AGE_DAYS=3
 
 `~/.config/brief/endpoints.json` is mode `0600` and has one endpoint, name `herald`, base `https://heraldfox.com`. The key is in that file. Do not copy it here.
 
-`GET /healthz` returned `{"ok": true, "state": "preparing", "sleep_ok": false}` while Strata was loading. The model is `inkling-2-mini-sq-10` on port 8090. Default route is Ethernet `enp4s0` via `192.168.100.1`. This computer is not reachable from the internet. The Cloudflare tunnel is a separate path.
+`GET /healthz` returned `{"ok": true, "state": "idle", "sleep_ok": false}` at 16:21, and `{"ok": true, "state": "working", "sleep_ok": false}` on the re-check. The model is `inkling-2-mini-sq-10` on port 8090. Default route is Ethernet `enp4s0` via `192.168.100.1`. This computer is not reachable from the internet. The Cloudflare tunnel is a separate path.
 
-Herald Fox counts read at 17:18: `new` 2812, `parsed` 0, `summarized` 1116, `ready` 180, `total` 4108. The length guide was measured at 17:15 from the 1,296 summaries in `summarized` and `ready`: mean 409 characters, English 391 (804), Spanish 437 (492). A saved story is not on the channel front page unless it is among the highest-scored items. Its page is `https://{channel}.heraldfox.com/{es/}article/{id}`.
+The queue reads `GET /v1/desks` and takes one eligible article from each desk, then continues the circle on the next pass (`~/.config/brief/desk-turn.json`). A desk with stored text is summarized and the headline is rewritten with that summary. A desk with nothing stored asks for one missing page. A short pace or a give-up is asked again, one article, with `refresh=true`. At most 4 page requests are posted in one pass. Logged passes: 16:18 manufacturing, energy, digital-technology, stem-cell, behavioral-health; 16:20 education, cybersecurity, health-medicine, manufacturing; 16:21 stem-cell, education, cybersecurity, health-medicine, energy. Inside the 3-day window, digital-technology had no `source_text=ok` (13 paced failures, 5 pending). The 16:18 pass moved one of those from failed to pending. It is still paced. The title and summary are written when the page text arrives. A saved story is not on the channel front page unless it is among the highest-scored items. Its page is `https://{channel}.heraldfox.com/{es/}article/{id}`.
 
 The local page shows the step, the model line, pause, stop, retry, and one row per article. **Stop** unloads the model immediately. **Pause** lets the current article finish. Each row has the channel, language, publisher, date, and the Herald Fox URL. A failed row has **Retry this**, which stays **Queued** until that retry finishes. The paste box was removed. `POST /v1/retry` and `python3 -m brief retry` still clear the cooldown. The page asks for a login. Pause, retry, and force on the page require that session. `GET /healthz` and `GET /v1/state` on this computer stay open.
 
@@ -114,7 +114,7 @@ The local page shows the step, the model line, pause, stop, retry, and one row p
 
 1. Remote client (`brief/client.py`) sends a Wake-on-LAN packet, waits up to about 90 seconds, then `POST /v1/articles`.
 2. `brief/server.py` takes one job lock (300 second wait), writes `~/.config/brief/busy`, and holds `systemd-inhibit` for the call.
-3. The queue reads `source_text` Herald Fox already stored. When the text is missing it posts `source-text` once and the server tries one download. It does not download the publisher URL. `brief/extract.py` remains for tests and for `POST /v1/articles` from the remote client.
+3. The queue reads `GET /v1/desks` and takes one article from each desk before any desk gets a second. Stored text is summarized. A missing page is one `POST .../source-text`. A short pace stored as failed is one `POST .../source-text?refresh=true`. This computer does not download the publisher URL. `brief/extract.py` remains for tests and for `POST /v1/articles` from the remote client.
 4. `brief/article.py` asks Strata for the article’s language. The request carries the checker rules: spoken voice, rhythm, banned words, and the other gates. One retry on a failed rule, then a voice pass if the draft passes. The voice pass gets the same rules.
 5. `brief/summarize.py` posts OpenAI chat completions to `VLLM_URL` (summaries, now Strata on 8090) or `OCR_URL` (images, vLLM on 8001). Thinking is off (`enable_thinking: false`).
 6. `brief/jobs.py` calls `brief/engines.py`, which stops Ollama and the other model unit, including the old `vllm-main` unit, then starts the one this call needs.
@@ -157,7 +157,7 @@ AI_MODEL=qwen3.5-9b
 | `brief/standing.py` | Headline, model line, and the last results shown on the local page. |
 | `brief/jobs.py` | The one job lock, shared by HTTP and the poll. |
 | `brief/engines.py` | Start and stop `strata-main`, `vllm-ocr`, the old `vllm-main`, and Ollama. One model at a time. |
-| `brief/queue.py` | Herald Fox partner poll, source-text fetch, outbox, pause, and force retry. |
+| `brief/queue.py` | Herald Fox partner poll, one article per desk, source-text fetch, outbox, pause, and force retry. |
 | `brief/summarize.py` | OpenAI client for vLLM. A GPU error restarts the vLLM unit that is current. |
 | `brief/article.py` | Pilo-shaped summary and the store gates. |
 | `brief/extract.py` | HTML to text, URL fetch, SSRF guard. |
@@ -179,7 +179,7 @@ AI_MODEL=qwen3.5-9b
 
 ## Next work
 
-1. Refused source text stays refused until **Retry this**. Do not download the publisher page from this computer. Login walls, `allow_http`, and week-long rate limits are final on Herald Fox until a person asks again.
+1. A login wall, paywall, robots refusal, proprietary source, or a rate limit of a week or longer stays failed until **Retry this**. A short pace or a give-up is asked again, one article, on that desk's turn. Do not download the publisher page from this computer. Digital-technology's fresh stories are still waiting on that pace. The title and summary are written only after Herald Fox stores the page.
 2. The prompt tells the model to write a summary of fewer than 450 characters. The local checker does not count sentences and does not reject a summary for being long, including one past 450 characters. It still requires a finished sentence, a spoken shape, and facts from the source. Herald Fox stores up to 4,000 characters. Do not restore Pilo’s `validate_summary` limits, and do not add a 450-character check after the model replies, unless LogicBison says those summaries must pass that checker.
 3. `POST /v1/documents` reads documents and images. Callers use `https://192.168.100.5:31281` or `https://server.aiepic.app`, both with the bearer token. See `docs/guides/integration.md`. The 1 Dec Triton 500 is cleared: the missing `triton_poi_fused_4.cubin` was recompiled under `~/.cache/brief/triton/WI5UBNWX…`, and a one-page PDF returned HTTP 200 (`model` `glm-ocr`). pizote.extract can retry `1589b043-87df-4e92-8665-d1a53f8e3f21.pdf` and `e4f2e713-8358-4a06-af40-c6637627beef.pdf`. A known good sample that reads `FERRY 1200` is still unrun. The page used for the retest had no real text, and GLM-OCR invented a description.
 4. The sleep hook on disk is `ethtool wol g`. BIOS Wake-on-LAN on and ErP off are still unconfirmed.
@@ -187,12 +187,11 @@ AI_MODEL=qwen3.5-9b
 
 ## This session
 
-2 Dec 2026, checked 20:37 (UTC-6). `brief-api` is active, started 20:35:13. The queue state is `idle`. Strata is unloaded until the next article. `python3 -m brief self-test` passed. Pilo News was not edited. These changes are committed on `main` and pushed to origin.
+6 Dec 2026, checked 16:22 (UTC-6). `brief-api` is active, started 16:16:36. Strata is active, started 16:18:41. `GET /healthz` was `idle` at 16:21 and `working` on the re-check. `python3 -m brief self-test` passed. Pilo News was not edited.
 
-- A company name that appears in the article may keep `.com`, `.net`, or `.org`. A period inside `IDScan.net` or `ID.me` is not a sentence break. `http`, `https`, `www`, and a domain the article does not contain still fail.
-- Two sentences under eight words are joined into one sentence. A stock phrase already written in the article is kept. Any other stock phrase is named in the retry. A copied headline is removed from the draft, and the retry quotes that headline.
-- The cybersecurity summary that had been saved with `IDScan. net` was repaired on Herald Fox. The stored text now reads `IDScan.net` and `ID.me`.
-- A first-person paste of an article's own lede can still be stored when the only failed phrase was one the article already used.
+- Each pass lists the desks and takes one eligible article from each before a second from any desk. The next pass continues the circle.
+- A desk with stored text gets a summary and a rewritten title. A desk with nothing stored asks for one missing page. A short pace or a give-up is asked again. A refusal or a week-long rate limit stays until **Retry this**. At most 4 page requests go out in one pass.
+- Digital-technology had no stored text inside the 3-day window. The 16:18 pass included it. One paced story moved from failed to pending and is still waiting on the host.
 
 ## Repo status
 
