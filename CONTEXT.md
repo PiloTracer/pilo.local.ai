@@ -104,7 +104,7 @@ ARTICLE_MAX_AGE_DAYS=3
 
 `~/.config/brief/endpoints.json` is mode `0600` and has one endpoint, name `herald`, base `https://heraldfox.com`. The key is in that file. Do not copy it here.
 
-`GET /healthz` returned `{"ok": true, "state": "idle", "sleep_ok": false}` at 16:21, and `{"ok": true, "state": "working", "sleep_ok": false}` on the re-check. The model is `inkling-2-mini-sq-10` on port 8090. Default route is Ethernet `enp4s0` via `192.168.100.1`. This computer is not reachable from the internet. The Cloudflare tunnel is a separate path.
+`GET /healthz` returned `{"ok": true, "state": "idle", "sleep_ok": false}` at 16:21, `working` while a summary was running, and `{"ok": true, "state": "completed", "sleep_ok": false}` on the close re-check. The model is `inkling-2-mini-sq-10` on port 8090. Default route is Ethernet `enp4s0` via `192.168.100.1`. This computer is not reachable from the internet. The Cloudflare tunnel is a separate path.
 
 The queue reads `GET /v1/desks` and takes one eligible article from each desk, then continues the circle on the next pass (`~/.config/brief/desk-turn.json`). A desk with stored text is summarized and the headline is rewritten with that summary. A desk with nothing stored asks for one missing page. A short pace or a give-up is asked again, one article, with `refresh=true`. At most 4 page requests are posted in one pass. Logged passes: 16:18 manufacturing, energy, digital-technology, stem-cell, behavioral-health; 16:20 education, cybersecurity, health-medicine, manufacturing; 16:21 stem-cell, education, cybersecurity, health-medicine, energy. Inside the 3-day window, digital-technology had no `source_text=ok` (13 paced failures, 5 pending). The 16:18 pass moved one of those from failed to pending. It is still paced. The title and summary are written when the page text arrives. A saved story is not on the channel front page unless it is among the highest-scored items. Its page is `https://{channel}.heraldfox.com/{es/}article/{id}`.
 
@@ -187,7 +187,7 @@ AI_MODEL=qwen3.5-9b
 
 ## This session
 
-6 Dec 2026, checked 16:22 (UTC-6). `brief-api` is active, started 16:16:36. Strata is active, started 16:18:41. `GET /healthz` was `idle` at 16:21 and `working` on the re-check. `python3 -m brief self-test` passed. Pilo News was not edited.
+6 Dec 2026, checked 16:22 (UTC-6). `brief-api` is active, started 16:16:36. Strata is active, started 16:18:41. `GET /healthz` was `idle` at 16:21 and `completed` on the close re-check. `python3 -m brief self-test` passed. Pilo News was not edited.
 
 - Each pass lists the desks and takes one eligible article from each before a second from any desk. The next pass continues the circle.
 - A desk with stored text gets a summary and a rewritten title. A desk with nothing stored asks for one missing page. A short pace or a give-up is asked again. A refusal or a week-long rate limit stays until **Retry this**. At most 4 page requests go out in one pass.
