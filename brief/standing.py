@@ -11,6 +11,9 @@ def _now():
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
+RESULT_KEEP = 100
+
+
 def _path(root=None):
     base = config.CONFIG_DIR if root is None else root
     return base / "results.json"
@@ -23,7 +26,7 @@ def _result_key(item):
     return ("title", item.get("title") or "")
 
 
-def recent_results(root=None, limit=20):
+def recent_results(root=None, limit=RESULT_KEEP):
     path = _path(root)
     if not path.exists():
         return []
@@ -43,9 +46,8 @@ def recent_results(root=None, limit=20):
             continue
         seen.add(key)
         unique.append(item)
-        if len(unique) >= limit:
-            break
-    return unique
+    unique.sort(key=lambda item: item.get("at") or "", reverse=True)
+    return unique[:limit]
 
 
 def _clip(value, limit):
@@ -81,12 +83,12 @@ def add_result(
         "retry": bool(retry),
     }
     key = _result_key(entry)
-    items = [item for item in recent_results(root, limit=20) if _result_key(item) != key]
+    items = [item for item in recent_results(root, limit=RESULT_KEEP) if _result_key(item) != key]
     items.insert(0, entry)
     path = _path(root)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(items[:20], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.write_text(json.dumps(items[:RESULT_KEEP], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.chmod(tmp, 0o644)
     os.replace(tmp, path)
     return entry
@@ -94,7 +96,7 @@ def add_result(
 
 def replace_result(article_id, *, detail, retry, root=None):
     """Correct one row where it already sits, so a refusal does not jump ahead of a summary."""
-    items = recent_results(root, limit=20)
+    items = recent_results(root, limit=RESULT_KEEP)
     found = False
     for item in items:
         if item.get("id") == article_id:
@@ -114,7 +116,7 @@ def replace_result(article_id, *, detail, retry, root=None):
 def drop_result(article_id, root=None):
     """Remove one article from the page. A wait is not a failed attempt."""
     key = ("id", str(article_id or ""))
-    items = [item for item in recent_results(root, limit=20) if _result_key(item) != key]
+    items = [item for item in recent_results(root, limit=RESULT_KEEP) if _result_key(item) != key]
     path = _path(root)
     if not path.exists():
         return

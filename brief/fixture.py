@@ -172,7 +172,7 @@ class _Handler(BaseHTTPRequestHandler):
         if expected is not None and int(expected) != int(row["revision"]):
             self._send(409, {"detail": "conflict"})
             return
-        for field in ("title", "content", "summary"):
+        for field in ("title", "excerpt", "content", "summary"):
             if payload.get(field):
                 row[field] = payload[field]
         if payload.get("summary_language"):

@@ -81,6 +81,14 @@
   button.retry-one { margin: 8px 0 0; }
   #retry { margin-left: 0; }
   #credentials button.secondary { margin-left: 0; }
+  .tabs { display: flex; gap: 8px; margin: 0 0 16px; }
+  .tabs button { margin-top: 0; }
+  .tabs button[aria-selected="false"] {
+    background: transparent;
+    color: var(--accent);
+    border: 1px solid var(--line);
+  }
+  #results-count { margin: 8px 0 0; font: 13px/1.4 system-ui, sans-serif; color: var(--muted); }
   .note { margin: 0 0 12px; color: var(--danger); font: 15px/1.4 system-ui, sans-serif; }
   #queue { margin: 0 0 6px; font: 18px/1.45 "Iowan Old Style", Palatino, Georgia, serif; color: var(--ink); }
   #queue.error { color: var(--danger); }
@@ -100,7 +108,11 @@
     <h1>Article brief</h1>
     <p>Summaries for Herald Fox. Each finished article links to its page.</p>
   </header>
-  <section class="panel">
+  <nav class="tabs">
+    <button type="button" id="tab-queue" aria-selected="true">Queue</button>
+    <button type="button" id="tab-login" aria-selected="false">Login</button>
+  </nav>
+  <section class="panel" id="queue-panel">
     <label>Where things stand</label>
     <p id="queue">Checking the queue…</p>
     <p id="article" class="facts"></p>
@@ -111,9 +123,10 @@
     <button class="secondary" id="retry" type="button">Retry</button>
     <div style="height: 14px"></div>
     <label>Results</label>
+    <p id="results-count"></p>
     <ul id="results" class="results"></ul>
   </section>
-  <section class="panel" id="credentials">
+  <section class="panel" id="credentials" hidden>
     <label>Login</label>
     <p id="credential-note" class="facts"></p>
     <p class="facts">Change the username, the password, or both. Leave the new password blank to keep the current one. The browser can save the new login.</p>
@@ -139,11 +152,16 @@ const articleLine = document.querySelector("#article");
 const articleUrl = document.querySelector("#article-url");
 const models = document.querySelector("#models");
 const results = document.querySelector("#results");
+const resultsCount = document.querySelector("#results-count");
 const retry = document.querySelector("#retry");
 const pause = document.querySelector("#pause");
 const stop = document.querySelector("#stop");
 let queuePaused = false;
 let queueStopped = false;
+const PAGE = 10;
+let shown = PAGE;
+let lastItems = [];
+let lastData = {};
 
 function channelName(value) {
   return String(value || "").replace(/-/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
@@ -171,18 +189,30 @@ function isQueued(item, data) {
 }
 
 function renderResults(items, data) {
+  lastItems = items || [];
+  lastData = data || {};
+  if (shown > lastItems.length) shown = Math.max(PAGE, lastItems.length);
+  paintResults();
+}
+
+function paintResults() {
+  const slice = lastItems.slice(0, Math.min(shown, lastItems.length));
   results.replaceChildren();
-  if (!items || !items.length) {
+  if (!lastItems.length) {
     const empty = document.createElement("li");
     empty.textContent = "No articles have been finished yet.";
     results.appendChild(empty);
+    resultsCount.textContent = "";
     return;
   }
-  items.forEach((item) => {
+  resultsCount.textContent = "Newest first. " + slice.length + " of " + lastItems.length + ".";
+  slice.forEach((item) => {
     const row = document.createElement("li");
     const meta = document.createElement("span");
-    meta.className = "meta" + (item.ok ? "" : " fail");
-    meta.textContent = (item.ok ? "Saved" : "Failed") + (item.title ? " · " + item.title : "");
+    const word = item.task === "partial" ? "Partial" : item.ok ? "Saved" : "Failed";
+    const clock = String(item.at || "").match(/T(\d{2}:\d{2})/);
+    meta.className = "meta" + (item.ok || item.task === "partial" ? "" : " fail");
+    meta.textContent = [clock ? clock[1] : "", word, item.title || ""].filter(Boolean).join(" · ");
     const facts = document.createElement("span");
     facts.className = "facts";
     facts.textContent = metaLine(item);
@@ -211,7 +241,7 @@ function renderResults(items, data) {
       const again = document.createElement("button");
       again.className = "secondary retry-one";
       again.type = "button";
-      const queued = isQueued(item, data || {});
+      const queued = isQueued(item, lastData);
       again.textContent = queued ? "Queued" : "Retry this";
       again.disabled = queued;
       again.addEventListener("click", () => forceRetry(item, again));
@@ -219,7 +249,25 @@ function renderResults(items, data) {
     }
     results.appendChild(row);
   });
+  if (slice.length < lastItems.length) {
+    const more = document.createElement("li");
+    more.id = "results-more";
+    results.appendChild(more);
+    if (moreObserver) moreObserver.observe(more);
+  }
 }
+
+let moreObserver = null;
+
+function revealMore() {
+  if (shown >= lastItems.length) return;
+  shown = Math.min(lastItems.length, shown + PAGE);
+  paintResults();
+}
+
+moreObserver = new IntersectionObserver((entries) => {
+  if (entries.some((entry) => entry.isIntersecting)) revealMore();
+}, { root: null, rootMargin: "160px" });
 
 function savedNote() {
   if (new URLSearchParams(location.search).get("saved") !== "1") return;
@@ -230,7 +278,7 @@ function savedNote() {
 
 async function refreshQueue() {
   try {
-    const response = await fetch("/v1/state");
+    const response = await fetch("/v1/state", { cache: "no-store" });
     if (response.status === 401) {
       location.assign("/");
       return;
@@ -394,6 +442,21 @@ retry.addEventListener("click", async () => {
     retry.disabled = false;
   }
 });
+function showTab(name) {
+  const queueTab = document.querySelector("#tab-queue");
+  const loginTab = document.querySelector("#tab-login");
+  const queuePanel = document.querySelector("#queue-panel");
+  const loginPanel = document.querySelector("#credentials");
+  const onQueue = name === "queue";
+  queuePanel.hidden = !onQueue;
+  loginPanel.hidden = onQueue;
+  queueTab.setAttribute("aria-selected", onQueue ? "true" : "false");
+  loginTab.setAttribute("aria-selected", onQueue ? "false" : "true");
+  if (onQueue) paintResults();
+}
+
+document.querySelector("#tab-queue").addEventListener("click", () => showTab("queue"));
+document.querySelector("#tab-login").addEventListener("click", () => showTab("login"));
 savedNote();
 refreshQueue();
 setInterval(refreshQueue, 5000);

@@ -27,6 +27,8 @@ LIST_PAGE = 100
 MAX_LIST_PAGES = 40
 FETCH_CAP = 4
 WEEK_SECONDS = 7 * 86400
+# Herald Fox's shortest Retry-After. One desk, then this pause, then the next.
+DESK_PAUSE = 5
 
 
 class EndpointError(Exception):
@@ -404,7 +406,7 @@ def choose_batch(groups, cooldown, now, limit, max_age=None, start_after=None):
 
     def _add(desk, item, bucket):
         if desk not in queues:
-            queues[desk] = {"summary": [], "fetch": [], "again": []}
+            queues[desk] = {"summary": [], "fetch": [], "again": [], "pending": []}
             order.append(desk)
         queues[desk][bucket].append(item)
 
@@ -426,6 +428,9 @@ def choose_batch(groups, cooldown, now, limit, max_age=None, start_after=None):
         for article in group.get("again") or []:
             if retryable(cooldown, article, now, max_age):
                 _add(_desk_name(article), (endpoint, article, "again"), "again")
+        for article in group.get("pending") or []:
+            if retryable(cooldown, article, now, max_age):
+                _add(_desk_name(article), (endpoint, article, "pending"), "pending")
     if not order:
         return None, []
     start = 0
@@ -439,27 +444,18 @@ def choose_batch(groups, cooldown, now, limit, max_age=None, start_after=None):
             lines[desk] = bucket["summary"]
         elif bucket["fetch"]:
             lines[desk] = bucket["fetch"]
-        else:
+        elif bucket["again"]:
             lines[desk] = bucket["again"]
+        else:
+            lines[desk] = bucket["pending"]
     picked = []
-    fetches = 0
-    while len(picked) < limit:
-        took = False
-        for desk in rotated:
-            line = lines[desk]
-            if not line:
-                continue
-            if line[0][2] in {"fetch", "again"} and fetches >= FETCH_CAP:
-                continue
-            item = line.pop(0)
-            picked.append(item)
-            if item[2] in {"fetch", "again"}:
-                fetches += 1
-            took = True
-            if len(picked) >= limit:
-                break
-        if not took:
+    for desk in rotated:
+        if len(picked) >= limit:
             break
+        line = lines[desk]
+        if not line:
+            continue
+        picked.append(line[0])
     if not picked:
         return None, []
     if any(item[2] in {"ready", "parsed", "new"} for item in picked):
@@ -540,7 +536,7 @@ def _refused(article):
 def _summary_payload(body):
     return {
         key: body[key]
-        for key in ("title", "summary", "summary_language", "expected_revision")
+        for key in ("title", "excerpt", "summary", "summary_language", "expected_revision")
         if body.get(key) is not None
     }
 
@@ -584,27 +580,38 @@ def _retry_revision(endpoint, item, transport):
 
 
 def default_summarize(settings, document, language):
-    from brief.article import build_article
+    from brief.article import _one_excerpt, build_article
 
     built = build_article(settings, document, [language])
+    excerpt, excerpt_status = _one_excerpt(
+        settings,
+        title=document.get("title_og") or document.get("title") or "",
+        excerpt=document.get("excerpt_og") or document.get("excerpt") or "",
+        language=language,
+    )
     return (
         built["summaries"][language],
         built["summary_status"][language],
         built["title"],
         built["title_status"],
+        excerpt,
+        excerpt_status,
     )
 
 
 def _read_summary(result):
-    """Older tests return the summary alone. A rewrite also returns the new title."""
+    """Older tests return the summary alone. A rewrite also returns the new title and excerpt."""
+    if isinstance(result, tuple) and len(result) >= 6:
+        summary, status, title, title_status, excerpt, excerpt_status = result[:6]
+        return summary, status, title, title_status, excerpt, excerpt_status
     if isinstance(result, tuple) and len(result) >= 4:
         summary, status, title, title_status = result[:4]
-        return summary, status, title, title_status
+        return summary, status, title, title_status, None, None
     if isinstance(result, tuple) and len(result) == 3:
         summary, status, title = result
-        return summary, status, title, "ok"
+        return summary, status, title, "ok", None, None
     summary, status = result
-    return summary, status, None, "ok"
+    return summary, status, None, "ok", None, None
 
 
 def _document_from_detail(detail, language):
@@ -620,6 +627,14 @@ def _document_from_detail(detail, language):
     )
     if document is None:
         raise ValueError("The article has no stored text")
+    og_title = (detail.get("title_og") or detail.get("title") or "").strip()
+    if og_title:
+        document["title"] = og_title[:300]
+        document["title_og"] = og_title[:300]
+    if detail.get("excerpt_og") is not None:
+        document["excerpt_og"] = detail.get("excerpt_og") or ""
+    elif detail.get("excerpt"):
+        document["excerpt_og"] = detail.get("excerpt")
     return document
 
 
@@ -628,11 +643,15 @@ def _generate(settings, article, document, language, summarize_fn):
     from brief import jobs
 
     jobs.checkpoint()
-    summary, status, title, title_status = _read_summary(summarize_fn(settings, document, language))
+    summary, status, title, title_status, excerpt, excerpt_status = _read_summary(
+        summarize_fn(settings, document, language)
+    )
     if status != "ok":
         raise ValueError(f"summary failed the checker: {status}")
     _require_title(article, title, title_status)
-    return summary, title, title_status
+    if excerpt_status not in (None, "ok"):
+        raise ValueError(f"excerpt failed the checker: {excerpt_status}")
+    return summary, title, title_status, excerpt
 
 
 def _require_title(article, title, title_status):
@@ -647,8 +666,8 @@ def _require_title(article, title, title_status):
         raise ValueError("title failed the checker: unchanged-title")
 
 
-def _summary_body(article, language, summary, content=None, title=None):
-    """The partner write is the summary and, when it changed, the headline."""
+def _summary_body(article, language, summary, content=None, title=None, excerpt=None):
+    """The partner write is the summary, the headline, and the rewritten excerpt."""
     del content
     summary = clip_for_partner(summary, MAX_SUMMARY)
     if not summary:
@@ -661,6 +680,29 @@ def _summary_body(article, language, summary, content=None, title=None):
     cleaned = (title or "").strip()
     if cleaned:
         body["title"] = cleaned[:500]
+    blurb = " ".join((excerpt or "").split())
+    if blurb:
+        body["excerpt"] = blurb[:4000]
+    return body
+
+
+def _saved_detail(source, body):
+    if source == "partial":
+        return "Partial. " + (body.get("excerpt") or body.get("title") or "Title and excerpt saved.")
+    return body.get("summary") or "Saved the article text."
+
+
+def _partial_body(article, title, excerpt):
+    """Title and excerpt only. Herald Fox marks an empty summary as partial."""
+    body = {
+        "title": " ".join((title or "").split())[:500],
+        "expected_revision": int(article["revision"]),
+    }
+    blurb = " ".join((excerpt or "").split())
+    if blurb:
+        body["excerpt"] = blurb[:4000]
+    if not body["title"]:
+        raise ValueError("title failed the checker: empty")
     return body
 
 
@@ -758,7 +800,23 @@ def _load_source(endpoint, article, transport, mode="auto"):
             return fresh
         raise ValueError(_source_problem(fresh if isinstance(fresh, dict) else {}))
     if status == "pending" and mode != "again":
-        return _wait(30)
+        fresh = _get_detail(endpoint, article.get("id"), transport)
+        if isinstance(fresh, dict) and fresh.get("retry_after") and "title" not in fresh and "source_text" not in fresh:
+            return fresh
+        if _good_text(fresh):
+            return fresh
+        if isinstance(fresh, dict) and str(fresh.get("source_text_status") or "") == "pending":
+            return _wait(_seconds_until(fresh.get("source_text_next_attempt_at")) or 30)
+        if isinstance(fresh, dict) and fresh.get("source_text_status") in {"blocked", "skipped"}:
+            return {"_terminal": fresh["source_text_status"], "article": fresh}
+        if isinstance(fresh, dict) and fresh.get("source_text_status") == "failed" and not _temporary_source_error(fresh):
+            return {"_terminal": "failed", "article": fresh}
+        if isinstance(fresh, dict) and _temporary_source_error(fresh):
+            article = fresh
+            status = "failed"
+            mode = "again"
+        else:
+            return _wait(30)
     if status in {"blocked", "skipped"} and mode != "again":
         return {"_terminal": status, "article": article}
     if status == "failed" and mode != "again":
@@ -842,7 +900,9 @@ def _classify_source(fresh, retry_after=None):
 def _document_from_source(article, fresh):
     text = str(fresh.get("source_text") or "")
     return {
-        "title": (article.get("title") or fresh.get("title") or "")[:300],
+        "title": (article.get("title_og") or article.get("title") or fresh.get("title_og") or fresh.get("title") or "")[:300],
+        "title_og": (article.get("title_og") or fresh.get("title_og") or article.get("title") or "")[:300],
+        "excerpt_og": article.get("excerpt_og") if article.get("excerpt_og") is not None else (fresh.get("excerpt_og") or article.get("excerpt") or ""),
         "url": article.get("url") or fresh.get("url") or "",
         "publisher": article.get("publisher") or fresh.get("publisher") or "",
         "published_at": article.get("published_at") or fresh.get("published_at"),
@@ -866,7 +926,7 @@ def _take_article(loaded, article):
     return merged
 
 
-def _handle_one(settings, endpoint, article, source, root, transport, summarize_fn, ensure=None):
+def _handle_one(settings, endpoint, article, source, root, transport, summarize_fn, ensure=None, partial_fn=None):
     from brief import jobs
 
     jobs.checkpoint()
@@ -875,7 +935,28 @@ def _handle_one(settings, endpoint, article, source, root, transport, summarize_
     language = str(article.get("language") or "").lower()
     if language not in {"en", "es"}:
         raise ValueError("The article language is not en or es")
-    if source == "parsed":
+    excerpt = None
+    if source == "partial":
+        from brief.article import partial_brief
+
+        _progress(settings, "reading", article)
+        title_og = (article.get("title_og") or article.get("title") or "").strip()
+        excerpt_og = article.get("excerpt_og")
+        if excerpt_og is None:
+            excerpt_og = article.get("excerpt") or ""
+        writer = partial_fn or partial_brief
+        title, title_status, excerpt, excerpt_status = writer(
+            settings, title_og=title_og, excerpt_og=str(excerpt_og or ""), language=language
+        )
+        original = dict(article)
+        original["title"] = title_og or article.get("title") or ""
+        _require_title(original, title, title_status)
+        if excerpt_status != "ok":
+            raise ValueError(f"excerpt failed the checker: {excerpt_status}")
+        body = _partial_body(article, title, excerpt)
+        article = dict(article)
+        article["title"] = body["title"]
+    elif source == "parsed":
         _progress(settings, "reading", article)
         detail = transport("GET", _article_url(endpoint, article["id"]), endpoint["token"], None)
         if detail.get("retry_after"):
@@ -890,9 +971,11 @@ def _handle_one(settings, endpoint, article, source, root, transport, summarize_
         fresh.setdefault("revision", article.get("revision"))
         language = str(fresh.get("language") or language).lower()
         document = _document_from_detail(fresh, language)
-        summary, title, title_status = _generate(settings, fresh, document, language, summarize_fn)
+        summary, title, title_status, excerpt = _generate(settings, fresh, document, language, summarize_fn)
         article = fresh
-        body = _summary_body(fresh, language, summary, None, title if title_status == "ok" else None)
+        body = _summary_body(
+            fresh, language, summary, None, title if title_status == "ok" else None, excerpt
+        )
     elif source == "summarized":
         _progress(settings, "reading", article)
         if article.get("source_text_status") == "ok" or _good_text(article):
@@ -920,6 +1003,8 @@ def _handle_one(settings, endpoint, article, source, root, transport, summarize_
             mode = "now"
         elif source == "again":
             mode = "again"
+        elif source == "pending":
+            mode = "pending"
         else:
             mode = article.get("_fetch") or "auto"
         fresh = _take_article(_load_source(endpoint, article, transport, mode), article)
@@ -937,12 +1022,12 @@ def _handle_one(settings, endpoint, article, source, root, transport, summarize_
         if fresh.get("revision") is not None:
             article["revision"] = fresh.get("revision")
         jobs.checkpoint()
-        if source in {"fetch", "again"} and ensure is not None:
+        if source in {"fetch", "again", "pending"} and ensure is not None:
             ensure(settings, "main")
         _progress(settings, "summarizing", article)
-        summary, title, title_status = _generate(settings, article, document, language, summarize_fn)
+        summary, title, title_status, excerpt = _generate(settings, article, document, language, summarize_fn)
         body = _summary_body(
-            article, language, summary, document.get("text") or "", title if title_status == "ok" else None
+            article, language, summary, document.get("text") or "", title if title_status == "ok" else None, excerpt
         )
     jobs.checkpoint()
     if title_status == "ok" and (title or "").strip():
@@ -956,11 +1041,11 @@ def _handle_one(settings, endpoint, article, source, root, transport, summarize_
             retried = _retry_revision(endpoint, {"id": article["id"], "body": body}, transport)
             if retried and 200 <= int(retried.get("status") or 0) < 300:
                 _outbox_path(root, endpoint["name"], article["id"]).unlink(missing_ok=True)
-                _record(article, source, True, body.get("summary") or "Saved the article text.", root=root)
+                _record(article, source, True, _saved_detail(source, body), root=root)
                 return retried
         else:
             _outbox_path(root, endpoint["name"], article["id"]).unlink(missing_ok=True)
-            _record(article, source, True, body.get("summary") or "Saved the article text.", root=root)
+            _record(article, source, True, _saved_detail(source, body), root=root)
     return result
 
 
@@ -1114,7 +1199,7 @@ def _adopt(group, key, rows, problem):
 
 
 def _collect_desks(endpoints, desks, transport, limit, cooldown, now, max_age=None):
-    """Oldest eligible article on each desk. A desk with no stored text still gets a turn."""
+    """One stored-text article per desk. A desk with no page text is left alone."""
     if max_age is None:
         max_age = article_max_age()
     published_from = _published_from(now, max_age)
@@ -1127,6 +1212,7 @@ def _collect_desks(endpoints, desks, transport, limit, cooldown, now, max_age=No
             "ready": [],
             "new": [],
             "again": [],
+            "pending": [],
             "summarized": [],
             "error": None,
         }
@@ -1149,26 +1235,74 @@ def _collect_desks(endpoints, desks, transport, limit, cooldown, now, max_age=No
             stopped = _adopt(group, "ready", ready, problem)
             if stopped:
                 return groups, stopped
-            if group.get("error") or parsed or ready:
-                continue
-            missing, problem = _walk(
-                endpoint, "new", transport, cooldown, now, FETCH_CAP, max_age,
-                source_text="none", industry=slug, published_from=published_from,
-            )
-            stopped = _adopt(group, "new", missing, problem)
-            if stopped:
-                return groups, stopped
-            if group.get("error") or missing:
-                continue
-            failed, problem = _walk(
-                endpoint, "new", transport, cooldown, now, FETCH_CAP, max_age,
-                source_text="failed", industry=slug, published_from=published_from,
-            )
-            stopped = _adopt(group, "again", failed, problem)
-            if stopped:
-                return groups, stopped
+            if group.get("error"):
+                break
         groups.append(group)
     return groups, None
+
+
+def _ready_on_desk(endpoint, slug, transport, cooldown, now, max_age):
+    """The oldest stored-text article on one desk, or nothing."""
+    published_from = _published_from(now, max_age)
+    plan = (("parsed", None, "parsed"), ("new", "ok", "ready"))
+    for processing, source_text, source in plan:
+        rows, problem = _walk(
+            endpoint,
+            processing,
+            transport,
+            cooldown,
+            now,
+            1,
+            max_age,
+            source_text=source_text,
+            industry=slug,
+            published_from=published_from,
+        )
+        if problem and (problem.get("retry_after") or problem.get("status") != 200):
+            return None, problem
+        if rows:
+            return (endpoint, rows[0], source), None
+    for source_text in ("pending", "none", "failed", "blocked", "skipped"):
+        rows, problem = _walk(
+            endpoint,
+            "new",
+            transport,
+            cooldown,
+            now,
+            1,
+            max_age,
+            source_text=source_text,
+            industry=slug,
+            published_from=published_from,
+        )
+        if problem and (problem.get("retry_after") or problem.get("status") != 200):
+            return None, problem
+        if rows:
+            return (endpoint, rows[0], "partial"), None
+    return None, None
+
+
+def _next_desk_article(endpoint, desks, transport, cooldown, now, max_age, start_after, pause):
+    """One article from the next desk that has stored text. Empty desks are skipped."""
+    order = list(desks)
+    if start_after in order:
+        index = (order.index(start_after) + 1) % len(order)
+        order = order[index:] + order[:index]
+    for index, slug in enumerate(order):
+        if index:
+            pause(DESK_PAUSE)
+        log.info("desk fetch: %s", slug)
+        item, problem = _ready_on_desk(endpoint, slug, transport, cooldown, now, max_age)
+        if problem and problem.get("retry_after"):
+            return None, problem
+        if problem and problem.get("status") != 200:
+            log.warning("desk %s: %s", slug, problem.get("error") or problem.get("status"))
+            continue
+        if item is None:
+            log.info("desk %s: no pending article", slug)
+            continue
+        return item, None
+    return None, None
 
 
 def _misleading(detail):
@@ -1183,12 +1317,12 @@ def _misleading(detail):
 
 def reconcile_results(root, endpoints, transport):
     """Replace a bare fetch failure with the server's real state. A wait is removed."""
-    from brief.standing import drop_result, recent_results
+    from brief.standing import RESULT_KEEP, drop_result, recent_results
 
     if not endpoints:
         return
     endpoint = endpoints[0]
-    for item in recent_results(root, limit=20):
+    for item in recent_results(root, limit=RESULT_KEEP):
         if item.get("ok") or not item.get("id") or not _misleading(item.get("detail") or ""):
             continue
         try:
@@ -1198,7 +1332,10 @@ def reconcile_results(root, endpoints, transport):
         if not isinstance(fresh, dict) or (fresh.get("retry_after") and "title" not in fresh):
             return
         status = fresh.get("source_text_status")
-        if status in (None, "", "pending", "ok", "expired"):
+        if status == "pending":
+            drop_result(item["id"], root=root)
+            continue
+        if status in (None, "", "ok", "expired"):
             drop_result(item["id"], root=root)
             continue
         if status in {"blocked", "skipped", "failed"}:
@@ -1225,6 +1362,7 @@ def poll_once(
     persist=None,
     transport=None,
     summarize_fn=None,
+    partial_fn=None,
     ensure=None,
     stop_models=None,
     now=None,
@@ -1301,21 +1439,35 @@ def poll_once(
         except Exception:
             log.exception("could not list desks")
             desks = []
+    pause_after = 5
     if desks:
-        groups, limited = _collect_desks(
-            cfg["endpoints"], desks, transport, cfg["batch_limit"], cooldown, now, max_age
+        item, limited = _next_desk_article(
+            cfg["endpoints"][0],
+            desks,
+            transport,
+            cooldown,
+            now,
+            max_age,
+            load_desk_turn(root),
+            time.sleep,
         )
+        groups = []
+        errors = []
+        task = "summarize" if item else None
+        items = [item] if item else []
+        pause_after = DESK_PAUSE
     else:
         groups, limited = _collect(cfg["endpoints"], transport, cfg["batch_limit"], cooldown, now, max_age)
+        if limited and limited.get("retry_after"):
+            _remember(persist, settings, empty_polls=0, sleep_armed=False, last_error="endpoint asked to slow down")
+            return limited["retry_after"]
+        errors = [group["error"] for group in groups if group.get("error")]
+        if errors:
+            _remember(persist, settings, last_error=errors[0])
+        task, items = choose_batch(groups, cooldown, now, cfg["batch_limit"], max_age)
     if limited and limited.get("retry_after"):
         _remember(persist, settings, empty_polls=0, sleep_armed=False, last_error="endpoint asked to slow down")
         return limited["retry_after"]
-    errors = [group["error"] for group in groups if group.get("error")]
-    if errors:
-        _remember(persist, settings, last_error=errors[0])
-    task, items = choose_batch(
-        groups, cooldown, now, cfg["batch_limit"], max_age, start_after=load_desk_turn(root)
-    )
     if not items:
         count = int(activity.poll_state()["empty_polls"]) + 1
         armed = count >= cfg["empty_polls"]
@@ -1341,6 +1493,7 @@ def poll_once(
             root=root,
             transport=transport,
             summarize_fn=summarize_fn,
+            partial_fn=partial_fn,
             ensure=ensure,
         )
     except jobs.Busy:
@@ -1362,7 +1515,7 @@ def poll_once(
     if result.get("retry_after"):
         _remember(persist, settings, last_error="endpoint asked to slow down")
         return result["retry_after"]
-    return 5
+    return pause_after
 
 
 def _release_article(root, article_id):
@@ -1376,7 +1529,7 @@ def _release_article(root, article_id):
     save_cooldown(root, cooldown)
 
 
-def process_batch(settings, task, items, *, root, transport, summarize_fn, ensure):
+def process_batch(settings, task, items, *, root, transport, summarize_fn, ensure, partial_fn=None):
     from brief.jobs import Stopped
 
     model = "main" if task == "summarize" else None
@@ -1389,7 +1542,7 @@ def process_batch(settings, task, items, *, root, transport, summarize_fn, ensur
                     break
                 try:
                     result = _handle_one(
-                        settings, endpoint, article, source, root, transport, summarize_fn, ensure
+                        settings, endpoint, article, source, root, transport, summarize_fn, ensure, partial_fn
                     )
                 except Stopped:
                     key = str(article.get("id") or "")
@@ -1422,6 +1575,28 @@ def process_batch(settings, task, items, *, root, transport, summarize_fn, ensur
                     continue
                 if int(result.get("status") or 0) == 202:
                     hold(cooldown, article.get("id"), now, seconds=int(result.get("retry_after") or 30))
+                    try:
+                        _handle_one(
+                            settings,
+                            endpoint,
+                            article,
+                            "partial",
+                            root,
+                            transport,
+                            summarize_fn,
+                            ensure,
+                            partial_fn,
+                        )
+                    except ValueError as exc:
+                        message = str(exc)
+                        log.info("skip %s: %s", article.get("id"), message)
+                        _record(article, "partial", False, message, root=root)
+                        strike(
+                            cooldown,
+                            article.get("id"),
+                            now,
+                            summary=message.startswith(("summary failed the checker", "title failed the checker")),
+                        )
                     continue
                 if result.get("retry_after"):
                     return result

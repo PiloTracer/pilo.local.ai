@@ -484,7 +484,27 @@ def _run_summary_age():
         8,
     )
     assert task == "summarize"
-    assert [item[1]["id"] for item in items] == ["young", "recent"]
+    assert [item[1]["id"] for item in items] == ["young"]
+    cooled = dict(cooldown)
+    strike(cooled, "young", now, summary=True)
+    task, items = choose_batch(
+        [
+            {
+                "endpoint": endpoint,
+                "parsed": [],
+                "new": [old, young, untried, recent],
+                "summarized": [
+                    {"id": "old-text", "published_at": iso(4 * 86400)},
+                    {"id": "fresh-text", "published_at": iso(86400)},
+                ],
+                "error": None,
+            }
+        ],
+        cooled,
+        now,
+        8,
+    )
+    assert [item[1]["id"] for item in items] == ["recent"]
     task, items = choose_batch(
         [
             {
@@ -539,7 +559,7 @@ def _run_batch_order():
     ]
     task, items = choose_batch(groups, {}, 0, 8)
     assert task == "summarize"
-    assert [item[1]["id"] for item in items] == ["parsed-1", "new-1"]
+    assert [item[1]["id"] for item in items] == ["parsed-1"]
     task, items = choose_batch(
         [
             {
@@ -580,11 +600,10 @@ def _run_desk_round():
     ]
     task, items = choose_batch(groups, {}, 0, 8)
     assert task == "summarize"
-    assert [item[1]["id"] for item in items] == ["l1", "d1", "l2"]
-    assert [item[2] for item in items] == ["ready", "fetch", "ready"]
+    assert [item[1]["id"] for item in items] == ["l1", "d1"]
+    assert [item[2] for item in items] == ["ready", "fetch"]
     task, items = choose_batch(groups, {}, 0, 8, start_after="legal")
-    assert items[0][1]["id"] == "d1"
-    assert items[0][2] == "fetch"
+    assert [item[1]["id"] for item in items] == ["d1", "l1"]
     paced = {
         "id": "paced",
         "industry": "digital-technology",
@@ -652,8 +671,80 @@ def _run_desk_round():
     )
     assert problem is None
     task, items = choose_batch(groups, {}, now, 8)
-    assert [item[1]["id"] for item in items] == ["legal-ok", "digital-paced"]
-    assert [item[2] for item in items] == ["ready", "again"]
+    assert [item[1]["id"] for item in items] == ["legal-ok"]
+    assert [item[2] for item in items] == ["ready"]
+    from brief.queue import _next_desk_article
+
+    asked = []
+    pauses = []
+
+    def step_transport(_method, url, _token, _payload):
+        query = parse_qs(urlparse(url).query)
+        industry = (query.get("industry") or [""])[0]
+        source = (query.get("source_text") or [None])[0]
+        asked.append((industry, source or (query.get("processing") or [""])[0]))
+        if industry == "digital-technology" and source == "ok":
+            rows = [
+                {
+                    "id": "digital-ok",
+                    "industry": "digital-technology",
+                    "language": "en",
+                    "published_at": young,
+                    "source_text_status": "ok",
+                }
+            ]
+        else:
+            rows = []
+        return {"status": 200, "data": {"data": rows, "meta": {}}, "retry_after": None, "error": None}
+
+    item, problem = _next_desk_article(
+        endpoint,
+        ["legal", "digital-technology"],
+        step_transport,
+        {},
+        now,
+        3 * 86400,
+        None,
+        pauses.append,
+    )
+    assert problem is None
+    assert item[1]["id"] == "digital-ok"
+    assert item[2] == "ready"
+    assert pauses == [5]
+    assert ("legal", "parsed") in asked
+    assert ("digital-technology", "ok") in asked
+
+
+def _run_partial_fields():
+    from brief.article import check_excerpt
+    from brief.queue import _partial_body
+
+    ok, reason = check_excerpt(
+        "AWS cut the time it takes to build a data center to 12 months.",
+        "AWS reduces data center development timeline to 12 months",
+        "The company says new sites can be ready in 12 months.",
+    )
+    assert ok, reason
+    ok, reason = check_excerpt(
+        "The company says new sites can be ready in 12 months.",
+        "AWS reduces data center development timeline to 12 months",
+        "The company says new sites can be ready in 12 months.",
+    )
+    assert reason == "unchanged-excerpt"
+    ok, reason = check_excerpt(
+        "AWS will open 400 sites next year.",
+        "AWS reduces data center development timeline to 12 months",
+        "The company says new sites can be ready in 12 months.",
+    )
+    assert reason == "invented-number"
+    body = _partial_body(
+        {"revision": 3},
+        "A shorter path to a new data center",
+        "AWS says a new site can be ready in 12 months.",
+    )
+    assert body["title"] == "A shorter path to a new data center"
+    assert "excerpt" in body and "summary" not in body
+    assert body["expected_revision"] == 3
 
 
 def _run_retry(root):
@@ -703,6 +794,19 @@ def _run_standing(root):
     assert found[0]["channel"] == "digital-technology"
     assert found[0]["language"] == "es"
     assert found[0]["publisher"] == "Example News"
+    for number in range(105):
+        add_result(
+            ok=True,
+            title=f"Story {number}",
+            task="new",
+            detail="Saved.",
+            article_id=f"keep-{number}",
+            root=root,
+        )
+    kept = recent_results(root)
+    assert len(kept) == 100
+    assert kept[0]["id"] == "keep-104"
+    assert kept[-1]["id"] == "keep-5"
     text = headline({"state": "working", "step": "summarizing", "article_title": "Harbor ferry", "phase_seconds": 12})
     assert "Harbor ferry" in text and "12s" in text
     assert "working" not in text.lower() or "Working on" in text
@@ -747,11 +851,15 @@ def _run_paced(root):
         return {"status": 200, "data": {"data": [], "meta": {}}, "retry_after": None, "error": None}
 
     add_endpoint("herald", "https://heraldfox.com", "sn_live_test", root=root)
+    def partial_fn(_settings, *, title_og, excerpt_og, language):
+        return "A different paced headline", "ok", "The paced story now has its own excerpt.", "ok"
+
     kwargs = dict(
         root=root,
         persist=lambda _settings: None,
         transport=transport,
         summarize_fn=_summarize,
+        partial_fn=partial_fn,
         ensure=lambda *_args: None,
         stop_models=lambda: None,
     )
@@ -759,7 +867,11 @@ def _run_paced(root):
     assert len(posts) == 1, posts
     poll_once(_Settings(), {"state": "idle"}, **kwargs)
     assert len(posts) == 1, posts
-    assert recent_results(root) == []
+    found = recent_results(root)
+    assert len(found) == 1
+    assert found[0]["id"] == "art-pace"
+    assert found[0]["task"] == "partial"
+    assert found[0]["detail"].startswith("Partial.")
 
 
 def _run_reconcile(root):
@@ -1265,6 +1377,7 @@ def run():
             _run_summary_age()
             _run_batch_order()
             _run_desk_round()
+            _run_partial_fields()
             _run_expired_refusal()
             _run_text_preference()
             _run_paced(Path(tmp) / "paced")
