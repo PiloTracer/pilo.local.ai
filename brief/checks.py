@@ -715,6 +715,23 @@ def _run_desk_round():
     assert ("digital-technology", "ok") in asked
 
 
+def _run_title_support():
+    from brief.article import title_retry
+
+    text = title_retry(
+        "title-shape",
+        "en",
+        "The plant opens. Work starts next year.",
+        "Texas PUC approves a gas plant",
+        "El Paso Electric will build a gas plant for Meta and Meta will pay the cost.",
+    )
+    assert "Use this excerpt as support" in text
+    assert "Meta will pay the cost" in text
+    assert "One line only." in text
+    bare = title_retry("title-shape", "en", "Two lines.", "Original", "")
+    assert "excerpt" not in bare.casefold()
+
+
 def _run_partial_fields():
     from brief.article import check_excerpt
     from brief.queue import _partial_body
@@ -1377,6 +1394,7 @@ def run():
             _run_summary_age()
             _run_batch_order()
             _run_desk_round()
+            _run_title_support()
             _run_partial_fields()
             _run_expired_refusal()
             _run_text_preference()

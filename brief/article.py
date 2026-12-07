@@ -738,6 +738,18 @@ def retry_instruction(reason, language, draft="", title=""):
     return text
 
 
+def title_retry(reason, language, draft, title, excerpt):
+    """The next title try. A failed headline gets the excerpt as support."""
+    text = "Rewrite the headline. " + retry_instruction(reason, language, draft, title)
+    support = " ".join((excerpt or "").split())
+    if not support:
+        return text + " One line only."
+    clip = support[:600]
+    if language == "es":
+        return text + f" Apóyate en esta entradilla, sin copiarla: {clip} Una sola línea."
+    return text + f" Use this excerpt as support, without copying it: {clip} One line only."
+
+
 def _lead(title, excerpt):
     """The title and the opening. A digit buried later in the article is not the story."""
     return f"{title or ''} {plain(excerpt or '')[:LEAD_CHARS]}"
@@ -1234,11 +1246,7 @@ def _one_title(settings, *, title, excerpt, language):
             {"role": "assistant", "content": last},
             {
                 "role": "user",
-                "content": (
-                    "Rewrite the headline. "
-                    + retry_instruction(reason, language, last, title)
-                    + " Keep the same event. The wording has to change. One line only."
-                ),
+                "content": title_retry(reason, language, last, title, excerpt),
             },
         ]
     log.warning("title rejected (%s): %s", reason, (last or "")[:300])
