@@ -237,7 +237,7 @@ function paintResults() {
       || reason.includes("proprietary source")
       || reason.includes("robots.txt")
       || reason.includes("rate limited (denied)");
-    if (!item.ok && item.id && item.retry !== false && !finished) {
+    if ((item.task === "partial" || !item.ok) && item.id && item.retry !== false && !finished) {
       const again = document.createElement("button");
       again.className = "secondary retry-one";
       again.type = "button";

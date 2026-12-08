@@ -639,71 +639,105 @@ def _document_from_detail(detail, language):
 
 
 def _generate(settings, article, document, language, summarize_fn):
-    """One pass. A failed summary or title is retried inside that pass, not by running both again."""
+    """One pass. Only a failed title stops the write. A failed summary or excerpt is left empty."""
     from brief import jobs
 
     jobs.checkpoint()
     summary, status, title, title_status, excerpt, excerpt_status = _read_summary(
         summarize_fn(settings, document, language)
     )
-    if status != "ok":
-        raise ValueError(f"summary failed the checker: {status}")
+    excerpt_out = excerpt if excerpt_status == "ok" else None
+    if title is None and title_status == "ok":
+        if status != "ok":
+            raise ValueError(f"summary failed the checker: {status}")
+        return summary, None, "ok", excerpt_out, status, excerpt_status
     _require_title(article, title, title_status)
-    if excerpt_status not in (None, "ok"):
-        raise ValueError(f"excerpt failed the checker: {excerpt_status}")
-    return summary, title, title_status, excerpt
+    summary_out = summary if status == "ok" else None
+    return summary_out, title, title_status, excerpt_out, status, excerpt_status
 
 
 def _require_title(article, title, title_status):
-    """A supplied headline must pass. Callers that omit one leave the stored title."""
+    """The headline is the one field a write requires. It is compared with the publisher headline."""
     if title is None and title_status == "ok":
         return
     if title_status != "ok":
         raise ValueError(f"title failed the checker: {title_status}")
     cleaned = (title or "").strip()
-    original = (article.get("title") or "").strip()
+    original = (article.get("title_og") or article.get("title") or "").strip()
     if not cleaned or cleaned.casefold() == original.casefold():
         raise ValueError("title failed the checker: unchanged-title")
 
 
-def _summary_body(article, language, summary, content=None, title=None, excerpt=None):
-    """The partner write is the summary, the headline, and the rewritten excerpt."""
-    del content
-    summary = clip_for_partner(summary, MAX_SUMMARY)
-    if not summary:
-        raise ValueError("The summary is empty")
-    body = {
-        "summary": summary,
-        "summary_language": language,
-        "expected_revision": int(article["revision"]),
-    }
-    cleaned = (title or "").strip()
+def _write_body(article, language, title, summary=None, excerpt=None):
+    """Title is required. A failed summary or excerpt is omitted.
+
+    Herald Fox rejects an empty string. Omitting the summary is what marks the
+    article partial. Omitting the excerpt leaves the stored blurb untouched.
+    """
+    body = {"expected_revision": int(article["revision"])}
+    cleaned = " ".join((title or "").split())
     if cleaned:
         body["title"] = cleaned[:500]
+    kept = clip_for_partner(summary, MAX_SUMMARY) if summary else ""
+    if kept:
+        body["summary"] = kept
+        body["summary_language"] = language
     blurb = " ".join((excerpt or "").split())
     if blurb:
         body["excerpt"] = blurb[:4000]
+    if not body.get("title") and not body.get("summary") and not body.get("excerpt"):
+        raise ValueError("title failed the checker: empty")
     return body
 
 
-def _saved_detail(source, body):
-    if source == "partial":
-        return "Partial. " + (body.get("excerpt") or body.get("title") or "Title and excerpt saved.")
-    return body.get("summary") or "Saved the article text."
+def _summary_body(article, language, summary, content=None, title=None, excerpt=None):
+    """Older name. A summary is included only when this pass produced one."""
+    del content
+    return _write_body(article, language, title, summary, excerpt)
 
 
 def _partial_body(article, title, excerpt):
-    """Title and excerpt only. Herald Fox marks an empty summary as partial."""
-    body = {
-        "title": " ".join((title or "").split())[:500],
-        "expected_revision": int(article["revision"]),
-    }
-    blurb = " ".join((excerpt or "").split())
-    if blurb:
-        body["excerpt"] = blurb[:4000]
-    if not body["title"]:
-        raise ValueError("title failed the checker: empty")
-    return body
+    """Title, plus an excerpt when this pass produced one."""
+    return _write_body(article, None, title, None, excerpt)
+
+
+def _saved_detail(body, summary_status, excerpt_status):
+    """Say what was stored. A title without a summary is a partial."""
+    if body.get("summary"):
+        return body["summary"]
+    bits = ["Partial. Title saved."]
+    if body.get("excerpt"):
+        bits.append("Excerpt saved.")
+    elif excerpt_status not in (None, "ok", "skipped"):
+        bits.append(f"Excerpt left empty: {excerpt_status}.")
+    else:
+        bits.append("Excerpt left empty.")
+    if summary_status not in (None, "ok", "skipped"):
+        bits.append(f"Summary left empty: {summary_status}.")
+    else:
+        bits.append("Summary left empty.")
+    return " ".join(bits)
+
+
+def _record_write(article, source, body, summary_status, excerpt_status, root):
+    """A title without a summary stays partial and can be retried."""
+    complete = bool(body.get("summary"))
+    _record(
+        article,
+        source if complete else "partial",
+        complete,
+        _saved_detail(body, summary_status, excerpt_status),
+        retry=not complete,
+        root=root,
+    )
+
+
+def _note_write(article, source, body, summary_status, excerpt_status, root):
+    """A content save is the page text. A title save is partial until a summary is stored."""
+    if body.get("content") and not body.get("title"):
+        _record(article, source, True, "Saved the article text.", root=root)
+        return
+    _record_write(article, source, body, summary_status, excerpt_status, root)
 
 
 def _progress(settings, step, article):
@@ -770,12 +804,21 @@ def _post_source(endpoint, article_id, transport, *, refresh=False, defer=False)
     return transport("POST", url, endpoint["token"], None)
 
 
+def _read_error(result, fallback):
+    """Turn a bare Herald Fox 404 into a sentence. Any other error is kept."""
+    error = str((result or {}).get("error") or "").strip()
+    code = int((result or {}).get("status") or 0)
+    if code == 404 or error.casefold() in {"not found", "article not found."}:
+        return "Herald Fox has no article with this id"
+    return error or fallback
+
+
 def _get_detail(endpoint, article_id, transport):
     result = transport("GET", _article_url(endpoint, article_id), endpoint["token"], None)
     if result.get("retry_after") and int(result.get("status") or 0) != 200:
         return result
     if int(result.get("status") or 0) != 200:
-        raise ValueError(result.get("error") or "Could not read the article")
+        raise ValueError(_read_error(result, "Could not read the article"))
     fresh = _data(result)
     if not isinstance(fresh, dict):
         raise ValueError("The article detail was not an object")
@@ -842,9 +885,11 @@ def _load_source(endpoint, article, transport, mode="auto"):
         refresh=mode == "again",
         defer=mode == "auto",
     )
-    if result.get("retry_after") and int(result.get("status") or 0) not in (200, 202):
-        return result
     status_code = int(result.get("status") or 0)
+    if status_code == 404:
+        return _page_missing(endpoint, article, transport, result)
+    if result.get("retry_after") and status_code not in (200, 202):
+        return result
     if status_code == 202:
         return _wait_for(result)
     if status_code != 200:
@@ -856,6 +901,27 @@ def _load_source(endpoint, article, transport, mode="auto"):
     if not isinstance(fresh, dict):
         raise ValueError("Herald Fox did not return the article")
     return _classify_source(fresh, result.get("retry_after"))
+
+
+def _page_missing(endpoint, article, transport, result):
+    """The page route returned 404. Wait when the article itself is still there.
+
+    A partial write would take the article off the summary list, so this only waits.
+    """
+    try:
+        fresh = _get_detail(endpoint, article.get("id"), transport)
+    except ValueError:
+        raise ValueError(_read_error(result, "Herald Fox has no article with this id")) from None
+    if isinstance(fresh, dict) and fresh.get("retry_after") and "title" not in fresh:
+        return fresh
+    if _good_text(fresh):
+        return fresh
+    log.info(
+        "page text not on Herald Fox for %s (%s); saving the title",
+        article.get("id"),
+        result.get("error") or "HTTP 404",
+    )
+    return {"_rewrite": True}
 
 
 def _seconds_until(stamp):
@@ -916,7 +982,7 @@ def _take_article(loaded, article):
     """Use the detail Herald Fox returned, and keep the queue's article id."""
     if not isinstance(loaded, dict):
         raise ValueError("Herald Fox did not return the article")
-    if loaded.get("_wait") or loaded.get("_terminal"):
+    if loaded.get("_wait") or loaded.get("_terminal") or loaded.get("_later") or loaded.get("_rewrite"):
         return loaded
     if loaded.get("retry_after") and "title" not in loaded and "source_text" not in loaded:
         return loaded
@@ -936,6 +1002,8 @@ def _handle_one(settings, endpoint, article, source, root, transport, summarize_
     if language not in {"en", "es"}:
         raise ValueError("The article language is not en or es")
     excerpt = None
+    summary_status = "skipped"
+    excerpt_status = "skipped"
     if source == "partial":
         from brief.article import partial_brief
 
@@ -952,8 +1020,9 @@ def _handle_one(settings, endpoint, article, source, root, transport, summarize_
         original["title"] = title_og or article.get("title") or ""
         _require_title(original, title, title_status)
         if excerpt_status != "ok":
-            raise ValueError(f"excerpt failed the checker: {excerpt_status}")
+            excerpt = None
         body = _partial_body(article, title, excerpt)
+        summary_status = "skipped"
         article = dict(article)
         article["title"] = body["title"]
     elif source == "parsed":
@@ -962,7 +1031,7 @@ def _handle_one(settings, endpoint, article, source, root, transport, summarize_
         if detail.get("retry_after"):
             return detail
         if detail.get("status") != 200:
-            raise ValueError(detail.get("error") or "Could not read the article")
+            raise ValueError(_read_error(detail, "Could not read the article"))
         fresh = _data(detail)
         if not isinstance(fresh, dict):
             raise ValueError("The article detail was not an object")
@@ -971,11 +1040,11 @@ def _handle_one(settings, endpoint, article, source, root, transport, summarize_
         fresh.setdefault("revision", article.get("revision"))
         language = str(fresh.get("language") or language).lower()
         document = _document_from_detail(fresh, language)
-        summary, title, title_status, excerpt = _generate(settings, fresh, document, language, summarize_fn)
-        article = fresh
-        body = _summary_body(
-            fresh, language, summary, None, title if title_status == "ok" else None, excerpt
+        summary, title, title_status, excerpt, summary_status, excerpt_status = _generate(
+            settings, fresh, document, language, summarize_fn
         )
+        article = fresh
+        body = _write_body(fresh, language, title, summary, excerpt)
     elif source == "summarized":
         _progress(settings, "reading", article)
         if article.get("source_text_status") == "ok" or _good_text(article):
@@ -985,6 +1054,12 @@ def _handle_one(settings, endpoint, article, source, root, transport, summarize_
         else:
             fresh = _load_source(endpoint, article, transport, "now")
         fresh = _take_article(fresh, article)
+        if fresh.get("_rewrite"):
+            return _handle_one(
+                settings, endpoint, article, "partial", root, transport, summarize_fn, ensure, partial_fn
+            )
+        if fresh.get("_later"):
+            return {"_later": True, "retry_after": fresh.get("retry_after") or 120, "status": 204, "error": None, "data": {}}
         if fresh.get("_wait"):
             return {"status": 202, "retry_after": fresh["retry_after"], "error": None, "data": {}}
         if fresh.get("retry_after") and "source_text" not in fresh:
@@ -1010,6 +1085,12 @@ def _handle_one(settings, endpoint, article, source, root, transport, summarize_
         fresh = _take_article(_load_source(endpoint, article, transport, mode), article)
         if fresh.get("_terminal"):
             return fresh
+        if fresh.get("_rewrite"):
+            return _handle_one(
+                settings, endpoint, article, "partial", root, transport, summarize_fn, ensure, partial_fn
+            )
+        if fresh.get("_later"):
+            return {"_later": True, "retry_after": fresh.get("retry_after") or 120, "status": 204, "error": None, "data": {}}
         if fresh.get("_wait"):
             return {"status": 202, "retry_after": fresh["retry_after"], "error": None, "data": {}}
         if fresh.get("retry_after") and "source_text" not in fresh and "title" not in fresh:
@@ -1025,10 +1106,10 @@ def _handle_one(settings, endpoint, article, source, root, transport, summarize_
         if source in {"fetch", "again", "pending"} and ensure is not None:
             ensure(settings, "main")
         _progress(settings, "summarizing", article)
-        summary, title, title_status, excerpt = _generate(settings, article, document, language, summarize_fn)
-        body = _summary_body(
-            article, language, summary, document.get("text") or "", title if title_status == "ok" else None, excerpt
+        summary, title, title_status, excerpt, summary_status, excerpt_status = _generate(
+            settings, article, document, language, summarize_fn
         )
+        body = _write_body(article, language, title, summary, excerpt)
     jobs.checkpoint()
     if title_status == "ok" and (title or "").strip():
         article = dict(article)
@@ -1041,11 +1122,11 @@ def _handle_one(settings, endpoint, article, source, root, transport, summarize_
             retried = _retry_revision(endpoint, {"id": article["id"], "body": body}, transport)
             if retried and 200 <= int(retried.get("status") or 0) < 300:
                 _outbox_path(root, endpoint["name"], article["id"]).unlink(missing_ok=True)
-                _record(article, source, True, _saved_detail(source, body), root=root)
+                _note_write(article, source, body, summary_status, excerpt_status, root)
                 return retried
         else:
             _outbox_path(root, endpoint["name"], article["id"]).unlink(missing_ok=True)
-            _record(article, source, True, _saved_detail(source, body), root=root)
+            _note_write(article, source, body, summary_status, excerpt_status, root)
     return result
 
 
@@ -1567,6 +1648,10 @@ def process_batch(settings, task, items, *, root, transport, summarize_fn, ensur
                         summary=message.startswith(("summary failed the checker", "title failed the checker")),
                     )
                     continue
+                if result.get("_later"):
+                    hold(cooldown, article.get("id"), now, seconds=int(result.get("retry_after") or 120))
+                    log.info("page text not ready for %s; trying again shortly", article.get("id"))
+                    continue
                 if result.get("_terminal"):
                     state = result["_terminal"]
                     detail = _source_problem(result.get("article") or article)
@@ -1894,7 +1979,7 @@ def _forced_work(settings, article_id, *, root, persist, transport, summarize_fn
             {"id": article_id, "title": article_id},
             "force",
             False,
-            detail.get("error") or "Could not read the article",
+            _read_error(detail, "Could not read the article"),
         )
         return 5
     fresh = _data(detail)
@@ -1928,6 +2013,12 @@ def _forced_work(settings, article_id, *, root, persist, transport, summarize_fn
     elif processing == "summarized":
         _record(fresh, "force", True, fresh.get("summary") or "This article already has a summary.")
         return 5
+    elif processing == "partial":
+        fresh = dict(fresh)
+        if fresh.get("source_text_status") == "ok" or _good_text(fresh):
+            task, source = "summarize", "ready"
+        else:
+            task, source = "summarize", "partial"
     else:
         _record(fresh, "force", False, f"This article is {processing or 'not waiting for work'}.")
         return 5

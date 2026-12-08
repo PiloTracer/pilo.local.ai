@@ -754,6 +754,8 @@ def _run_partial_fields():
         "The company says new sites can be ready in 12 months.",
     )
     assert reason == "invented-number"
+    from brief.queue import _saved_detail, _write_body
+
     body = _partial_body(
         {"revision": 3},
         "A shorter path to a new data center",
@@ -762,6 +764,30 @@ def _run_partial_fields():
     assert body["title"] == "A shorter path to a new data center"
     assert "excerpt" in body and "summary" not in body
     assert body["expected_revision"] == 3
+    title_only = _write_body(
+        {"revision": 4},
+        "en",
+        "Kentucky gas plant estimate rises 19 percent",
+        None,
+        None,
+    )
+    assert title_only == {
+        "title": "Kentucky gas plant estimate rises 19 percent",
+        "expected_revision": 4,
+    }
+    full = _write_body(
+        {"revision": 4},
+        "en",
+        "Kentucky gas plant estimate rises 19 percent",
+        "LG&E raised the estimate.",
+        "The new figure is 19 percent.",
+    )
+    assert full["summary"] == "LG&E raised the estimate."
+    assert full["excerpt"] == "The new figure is 19 percent."
+    note = _saved_detail(title_only, "rhythm", "excerpt-shape")
+    assert note.startswith("Partial. Title saved.")
+    assert "Excerpt left empty: excerpt-shape." in note
+    assert "Summary left empty: rhythm." in note
 
 
 def _run_retry(root):
@@ -935,6 +961,49 @@ def _run_reconcile(root):
     assert "art-pace" not in found
     assert "403" in found["art-no"]["detail"]
     assert found["art-no"]["retry"] is False
+
+
+def _run_missing_page():
+    from brief.queue import _load_source
+
+    endpoint = {"name": "herald", "base_url": "https://heraldfox.com", "token": "t"}
+
+    def waiting(method, url, token, payload):
+        if method == "POST":
+            return {"status": 404, "data": {}, "retry_after": None, "error": "Not Found"}
+        return {
+            "status": 200,
+            "data": {"data": {"id": "art-404", "title": "Still here", "source_text_status": "pending"}},
+            "retry_after": None,
+            "error": None,
+        }
+
+    loaded = _load_source(endpoint, {"id": "art-404", "title": "Still here"}, waiting, "now")
+    assert loaded.get("_rewrite") is True, loaded
+
+    def gone(method, url, token, payload):
+        return {"status": 404, "data": {}, "retry_after": None, "error": "Not Found"}
+
+    try:
+        _load_source(endpoint, {"id": "art-gone", "title": "Gone"}, gone, "now")
+    except ValueError as exc:
+        assert "no article" in str(exc).casefold(), exc
+    else:
+        raise AssertionError("a missing article should fail")
+
+    def stored(method, url, token, payload):
+        if method == "POST":
+            return {"status": 404, "data": {}, "retry_after": None, "error": "Not Found"}
+        text = "The harbor ferry carried 1200 people across the bay this morning and added a sailing."
+        return {
+            "status": 200,
+            "data": {"data": {"id": "art-ready", "title": "Ferry", "source_text": text, "source_text_status": "ok"}},
+            "retry_after": None,
+            "error": None,
+        }
+
+    loaded = _load_source(endpoint, {"id": "art-ready", "title": "Ferry"}, stored, "now")
+    assert "1200" in (loaded.get("source_text") or ""), loaded
 
 
 def _run_expired_refusal():
@@ -1396,6 +1465,7 @@ def run():
             _run_desk_round()
             _run_title_support()
             _run_partial_fields()
+            _run_missing_page()
             _run_expired_refusal()
             _run_text_preference()
             _run_paced(Path(tmp) / "paced")

@@ -671,6 +671,68 @@ def cmd_self_test(_args):
         "The SEC charged Freedom Holding and Timur Turlov with fraud.",
     )
     assert reason == "title-shape", reason
+    ok, reason = check_title(
+        "DOJ delays substantive comments on the Union Pacific-Norfolk Southern merger until Jan. 15",
+        "DOJ delays comment on high-stakes Union Pacific-Norfolk Southern railroad merger until January 15",
+        "The comment period runs to January 15.",
+    )
+    assert ok, reason
+    ok, reason = check_title(
+        "Entre latinos con menos recursos en EE. UU., los nacidos allí muestran más del doble de depresión que los inmigrantes",
+        "Entre los latinos con menos recursos en EE. UU., los nacidos allí registran el doble de depresión",
+        "Los nacidos en EE. UU. registran el doble de depresión.",
+    )
+    assert ok, reason
+    from brief.article import check_excerpt, excerpt_retry, shape_excerpt
+    from brief.article import title_retry as headline_retry
+
+    kept, reason = choose_title(
+        "DOJ delays substantive comments on the Union Pacific-Norfolk Southern merger until Jan. 15, 2027"
+        "DOJ pushes the rail merger view to Jan. 15, 2027",
+        "DOJ delays comment on the Union Pacific-Norfolk Southern railroad merger until January 15",
+        "The department set the date as January 15.",
+    )
+    assert reason == "invented-number", (reason, kept)
+    named = headline_retry(
+        "invented-number",
+        "en",
+        kept,
+        "DOJ delays comment on the merger until January 15",
+        "The department set the date as January 15.",
+    )
+    assert "2027" in named, named
+
+    china = (
+        "A Chinese power company says its zero-power grid project is now in commercial operation. "
+        "Datang Wangtan Power Generation Co., part of China Datang Corp., said the Tangshan plant began operating on December 5."
+    )
+    ok, reason = check_excerpt(
+        china,
+        "China Group Brings Zero-Power Grid Connection Project Online",
+        "Datang Wangtan Power Generation Co. began operating on December 5.",
+    )
+    assert ok, reason
+    volvo = (
+        "Volvo Group has opened a $700 million Class 8 truck plant near Monterrey, Mexico, "
+        "adding to its U.S. production footprint. The story first appeared on FreightWaves."
+        "Volvo Group has opened a $700 million Class 8 truck plant near Monterrey."
+    )
+    shaped = shape_excerpt(volvo)
+    assert shaped.count("Volvo Group") == 1, shaped
+    ok, reason = check_excerpt(
+        shaped,
+        "Volvo opens $700M Class 8 truck plant in Mexico",
+        "Volvo Group opened a $700 million plant near Monterrey, adding to its U.S. footprint.",
+    )
+    assert ok, (reason, shaped)
+    aside = shape_excerpt(
+        "The user asks to rewrite the excerpt in English, but the original is Spanish. Need decide."
+    )
+    ok, reason = check_excerpt(aside, "GL.iNet y las reverse shells", "GL.iNet reconoció el método.")
+    assert reason == "excerpt-shape", reason
+    spanish = excerpt_retry("excerpt-shape", "es", aside, "GL.iNet", "GL.iNet reconoció el método.")
+    assert spanish.startswith("Devuelve solo la entradilla"), spanish
+    assert "Rewrite the excerpt" not in spanish
     from brief import article as article_mod
 
     asks = []
